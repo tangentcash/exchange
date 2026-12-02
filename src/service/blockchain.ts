@@ -552,7 +552,7 @@ export class Blockchain {
             return;
 
         const recipients = await this.offchainRecipients();
-        const result = await RPC.getMempoolPreattestations(0, count, { transactionIds: [], addresses: [...recipients], memoAccounts: [amsAccount] });
+        const result = await RPC.getMempoolPreattestations(0, count, { addresses: [...recipients], memoAccount: amsAccount });
         const items: any[] = Array.isArray(result) ? result : (result != null && typeof result == 'object' && Array.isArray(result['transactions']) ? result['transactions'] : []);
         const preattestations: Record<string, PreattestationEvent[]> = { };
         for (let i = 0; i < items.length; i++) {
