@@ -1,19 +1,18 @@
-import { randomBytes } from 'crypto';
 import { AssetId, ByteUtil, Chain, Hashsig, Messages, RPC, SchemaUtil, Signing, Spot, Stream, Transactions, UiUtil, Uint256, Hashing } from 'tangentsdk';
 import { Log } from '../logging';
 import { Connection, Cursor, Notification, Exchange, PriceDescriptors, RouterPath, TimeCursor, NotificationData, Sequencer } from './exchange';
 import { FastifyInstance } from 'fastify/types/instance';
 import { Blockchain, BlockchainInfo } from './blockchain';
 import { AggregatedLevel, AggregatedLog, AggregatedPair, Contract, ContractType, Order, Pool, DelegatedPool, PseudoDelegatedPool, PseudoDelegatedState, Balance } from '../types';
-import fastify, { FastifyReply, FastifyRequest } from 'fastify';
-import fastifyWebsocket, { WebSocket } from '@fastify/websocket';
-import cors from '@fastify/cors';
-import BigNumber from 'bignumber.js';
 import { Peers } from './peers';
 import { Quotes } from './market';
 import { Common } from '../common';
 import { Booking, BookingStatus, BookingSwap, AmsParameters, SpendMessageParams, RespendMessageParams, SendQuota, NoSendQuota } from '../types';
 import { BookingAcquisition, BookingLimits, BookingRateLimit } from './ratelimit';
+import fastify, { FastifyReply, FastifyRequest } from 'fastify';
+import fastifyWebsocket, { WebSocket } from '@fastify/websocket';
+import cors from '@fastify/cors';
+import BigNumber from 'bignumber.js';
 
 export type Options = {
     host: string,
@@ -79,6 +78,7 @@ export class Relay {
     static channels: Record<string, ChannelNode> = { };
     static server: any;
     static ipSource: 'direct' | 'x-real-ip' | 'x-forwarded-for' = 'direct';
+    static id: number = 0;
 
     static resolveIp(request: FastifyRequest): string | null {
         if (this.ipSource == 'x-real-ip') {
@@ -173,8 +173,9 @@ export class Relay {
         };
     }
     static channelable(context: any, callback: (channel: ChannelNode, args?: any) => Promise<any>): ((socket: WebSocket, request: FastifyRequest) => void) {
+        const idRange = 2 ** 48 - 1;
         return (socket: WebSocket, request: FastifyRequest) => {
-            const id = ByteUtil.uint8ArrayToHexString(randomBytes(16));
+            const id = (++Relay.id % idRange).toString(16);
             const ip = Relay.resolveIp(request) || id;
             const channel = { id: id, socket: socket, accounts: new Set<string>(), ip: ip };
             this.channels[id] = channel;

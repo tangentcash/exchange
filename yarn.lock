@@ -802,7 +802,7 @@ supports-preserve-symlinks-flag@^1.0.0:
 
 "tangentsdk@https://github.com/tangentcash/sdk.git":
   version "1.0.0"
-  resolved "https://github.com/tangentcash/sdk.git#ed91e86c08aae979beb1c086d0f6afa23da8ad4f"
+  resolved "https://github.com/tangentcash/sdk.git#effa8c5d9bf40f073d09cee239b4eafe952a7a7e"
   dependencies:
     "@ethersproject/random" "5.8.0"
     "@noble/hashes" "1.8.0"
