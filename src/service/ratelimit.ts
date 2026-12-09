@@ -54,6 +54,7 @@ export class BookingRateLimit {
     static commitBooking(acquisition: BookingAcquisition): void {
         if (!acquisition.ok || acquisition.time == 0)
             return;
+        
         this.instance.push(acquisition.time);
         if (acquisition.key != null) {
             const hits = this.addresses.get(acquisition.key) ?? [];

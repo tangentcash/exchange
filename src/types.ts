@@ -297,7 +297,8 @@ export type Booking = {
     proofTransactionId: string | null,
     relayError: string | null,
     routingAddress: string | null,
-    attestateHash: string | null
+    attestateHash: string | null,
+    referralId: string | null
 };
 
 export enum BookingStatus {

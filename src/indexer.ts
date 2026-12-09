@@ -8,8 +8,8 @@ import { Common } from './common';
 import { ContractType } from './types';
 import { BigNumber } from 'bignumber.js';
 import { Quotes } from './service/market';
-import fs from 'fs';
 import { Chain } from 'tangentsdk';
+import fs from 'fs';
 
 BigNumber.config({ DECIMAL_PLACES: 18, ROUNDING_MODE: 1 });
 

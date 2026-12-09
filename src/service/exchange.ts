@@ -97,6 +97,7 @@ export type Options = {
         confirmTimeout?: number;
         maxGasPrice?: number;
     }
+    referrals?: string[];
 }
 
 export type Caches = {
@@ -153,6 +154,7 @@ export class TimeCursor {
 
 export class Exchange {
     private static config: pq.Options<any> | null = null;
+    private static referrals: string[] = [];
     static listeners: Record<string, pq.ListenMeta> = { };
     static intervals: number[] = [2628000, 604800, 259200, 86400, 14400, 3600, 1800, 900, 300, 60];
     static connection: pq.Sql;
@@ -190,6 +192,9 @@ export class Exchange {
         } else {
             this.sequencer = null;
         }
+
+        this.referrals = Array.isArray(config.referrals) ? config.referrals.filter((value): value is string => typeof value == 'string' && value.trim().length > 0).map((value) => value.trim()) : [];
+        Log.info('referrals:', this.referrals == null ? 'not configured (all referral ids accepted)' : this.referrals.length > 0 ? this.referrals.join(', ') : 'empty (no referral ids accepted)');           
 
         const options: pq.Options<any> = {
             host: config.host || 'localhost',
@@ -441,12 +446,22 @@ export class Exchange {
             proof_transaction_id TEXT DEFAULT NULL,
             relay_error TEXT DEFAULT NULL,
             attestate_hash BYTEA DEFAULT NULL,
+            referral_id TEXT DEFAULT NULL,
             PRIMARY KEY (id),
             UNIQUE (tx_hash)
         );
         CREATE UNIQUE INDEX IF NOT EXISTS bookings_active_handle ON bookings (asset_id, amount) WHERE status NOT IN ('finalized', 'expired');
         CREATE INDEX IF NOT EXISTS bookings_lookup ON bookings (asset_id, amount);
         CREATE INDEX IF NOT EXISTS bookings_status ON bookings (status);
+        CREATE INDEX IF NOT EXISTS bookings_referral ON bookings (referral_id);
+
+        CREATE TABLE IF NOT EXISTS referrals
+        (
+            tx_hash BYTEA NOT NULL,
+            referral_id TEXT NOT NULL,
+            created_time BIGINT NOT NULL,
+            PRIMARY KEY (tx_hash)
+        );
 
         CREATE MATERIALIZED VIEW IF NOT EXISTS pairs_view AS (
             WITH timings AS (
@@ -4173,6 +4188,7 @@ export class Exchange {
         if (assetId == null)
             throw new Error('cannot find booked asset ' + asset.id);
 
+        const referralId = await this.takeReferral(booking.txHash, connection);
         const result = await this.resultOf(sql`
         INSERT INTO bookings
         (
@@ -4182,7 +4198,8 @@ export class Exchange {
             status,
             expires_block,
             tx_hash,
-            block_number
+            block_number,
+            referral_id
         )
         VALUES
         (
@@ -4192,7 +4209,8 @@ export class Exchange {
             ${BookingStatus.AwaitingDeposit},
             ${booking.expiresBlock},
             ${booking.txHash.toUint8Array()},
-            ${booking.blockNumber}
+            ${booking.blockNumber},
+            ${referralId}
         )
         ON CONFLICT (tx_hash) DO NOTHING
         RETURNING id`);
@@ -4257,7 +4275,6 @@ export class Exchange {
             return null;
         }
     }
-
     static async getBookings(cursor: Cursor, publicKeys?: string[] | null, statuses?: string[] | null, connection?: pq.TransactionSql): Promise<Booking[]> {
         const sql = connection || this.connection;
         const result = await this.resultOf(sql`
@@ -4353,6 +4370,22 @@ export class Exchange {
         const sql = connection || this.connection;
         await this.resultOf(sql`UPDATE bookings SET relay_error = ${relayError} WHERE id = ${bookingId.toString()}`);
     }
+    static acceptsReferral(referral: string): boolean {
+        return this.referrals.includes(referral);
+    }
+    static async setReferral(txHash: Uint256, referral: string, connection?: pq.TransactionSql): Promise<void> {
+        const sql = connection || this.connection;
+        await this.resultOf(sql`DELETE FROM referrals WHERE created_time <= ${Date.now() - 86400000}`);
+        await this.resultOf(sql`
+        INSERT INTO referrals (tx_hash, referral_id, created_time)
+        VALUES (${txHash.toUint8Array()}, ${referral}, ${Date.now()})
+        ON CONFLICT (tx_hash) DO UPDATE SET referral_id = ${referral}, created_time = ${Date.now()}`);
+    }
+    private static async takeReferral(txHash: Uint256, connection?: pq.TransactionSql): Promise<string | null> {
+        const sql = connection || this.connection;
+        const result = await this.resultOf(sql`DELETE FROM referrals WHERE tx_hash = ${txHash.toUint8Array()} RETURNING referral_id`);
+        return result.length > 0 && result[0]['referral_id'] != null ? String(result[0]['referral_id']) : null;
+    }
     private static async getBookingsByProofTransactionId(proofTransactionId: string, connection?: pq.TransactionSql): Promise<Booking[]> {
         const sql = connection || this.connection;
         const result = await this.resultOf(sql`
@@ -4446,7 +4479,8 @@ export class Exchange {
             proofTransactionId: value['proof_transaction_id'] != null ? String(value['proof_transaction_id']) : null,
             relayError: value['relay_error'] != null ? String(value['relay_error']) : null,
             routingAddress: value['routing_address'] != null ? String(value['routing_address']) : null,
-            attestateHash: value['attestate_hash'] != null ? new Uint256(new Uint8Array(value['attestate_hash'])).toHex() : null
+            attestateHash: value['attestate_hash'] != null ? new Uint256(new Uint8Array(value['attestate_hash'])).toHex() : null,
+            referralId: value['referral_id'] != null ? String(value['referral_id']) : null
         };
     }
     private static async resultOf<T>(result: Promise<T>): Promise<T> {

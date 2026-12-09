@@ -37,7 +37,8 @@ export type SwapExecution = {
     contractFunction: string,
     args: unknown[],
     describe: string,
-    bridgeSend?: boolean
+    bridgeSend?: boolean,
+    referral?: string | null
 }
 
 export type SwapReference = {
@@ -994,8 +995,18 @@ export namespace Router {
                 if (!gasLimit.gt(0))
                     throw new Error('failed to simulate transaction');
 
-                const transactionHash = await RPC.submitTransaction(build(gasLimit).encode());
-                if (!transactionHash)
+                const transaction = build(gasLimit);
+                const bookedTx = transaction.hash();
+                const transactionHash = bookedTx.toHex();
+                if (options.referral != null && options.referral.length > 0) {
+                    try {
+                        await Exchange.setReferral(bookedTx, options.referral);
+                    } catch (exception) {
+                        Log.error('relay', `failed recording referral ${options.referral} for tx ${transactionHash}:`, exception);
+                    }
+                }
+
+                if (!await RPC.submitTransaction(transaction.encode()))
                     throw new Error('failed to submit transaction');
 
                 const deadline = Date.now() + sequencer.confirmTimeout * 1_000;
@@ -1370,7 +1381,7 @@ export namespace Router {
 
             return best;
         }
-        static async book(args: { contract?: string, asset?: string | number, amount?: string | number, publicKey?: string }, _response?: FastifyReply, meta?: CallMeta): Promise<SwapReference> {
+        static async book(args: { contract?: string, asset?: string | number, amount?: string | number, publicKey?: string, referral?: string }, _response?: FastifyReply, meta?: CallMeta): Promise<SwapReference> {
             const limit: BookingAcquisition = BookingRateLimit.acquireBooking(meta != null ? meta.ip : null);
             if (!limit.ok) {
                 const exception = new Error(limit.scope == 'instance'
@@ -1379,8 +1390,8 @@ export namespace Router {
                 exception.retryAfter = limit.retryAfter;
                 throw exception;
             }
-            const contract = await this.contract();
-            this.sequencer();
+
+            const contract = await this.contract(); this.sequencer();
             if (typeof args.asset != 'string' && typeof args.asset != 'number')
                 throw new Error('Asset is required');
 
@@ -1410,6 +1421,10 @@ export namespace Router {
             if (publicKey == null)
                 throw new Error('Public key must be a valid compressed secp256k1 point (epoint264, 0x hex)');
 
+            const referral = typeof args.referral == 'string' && args.referral.trim().length > 0 ? args.referral.trim().substring(0, 128) : null;
+            if (referral != null && !Exchange.acceptsReferral(referral))
+                throw new Error('Referral id is not accepted');
+
             const openStatuses = Object.values(BookingStatus).filter((v) => v != BookingStatus.Finalized && v != BookingStatus.Expired);
             const tick = new BigNumber(10).pow(-precision);
             let reserved = false;
@@ -1430,10 +1445,10 @@ export namespace Router {
                 contractAccount: contract.account || '',
                 contractFunction: Spot.AMS.bookDeposit,
                 args: [asset.toUint256(), amount, ByteUtil.hexStringToUint8Array(publicKey)],
-                describe: `book ${asset.id} ${amount.toString()} @ ${contract.account}`
+                describe: `book ${asset.id} ${amount.toString()} @ ${contract.account}`,
+                referral: referral
             }));
             BookingRateLimit.commitBooking(limit);
-
             return { transaction: transaction, amount: amount.toString() };
         }
         static async spend(args: { depositHash?: string, bridgeHash?: string, routingAddress?: string, tokenPath?: unknown, feePath?: unknown, feeQuote?: unknown, signature?: string }): Promise<SwapReference> {
