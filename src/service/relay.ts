@@ -1419,9 +1419,9 @@ export namespace Router {
             if (publicKey == null)
                 throw new Error('Public key must be a valid compressed secp256k1 point (epoint264, 0x hex)');
 
-            const referral = typeof args.referral == 'string' && args.referral.trim().length > 0 ? args.referral.trim().substring(0, 128) : null;
+            let referral = typeof args.referral == 'string' && args.referral.trim().length > 0 ? args.referral.trim().substring(0, 128) : null;
             if (referral != null && !Exchange.acceptsReferral(referral))
-                throw new Error('Referral id is not accepted');
+                referral = null;
 
             const openStatuses = Object.values(BookingStatus).filter((v) => v != BookingStatus.Finalized && v != BookingStatus.Expired);
             const tick = new BigNumber(10).pow(-precision);
