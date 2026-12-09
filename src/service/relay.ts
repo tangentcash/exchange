@@ -1262,7 +1262,7 @@ export namespace Router {
             if (cached != null && Date.now() - cached.time < Swaps.resolverTtl) {
                 const bestCachedLeg = cached.value.path != null && cached.value.path.length > 0 && cached.value.path[0].length > 0 ? cached.value.path[0][cached.value.path[0].length - 1] : null;
                 const cachedReceived = bestCachedLeg != null ? (bestCachedLeg.output.max.gt(0) ? bestCachedLeg.output.max : bestCachedLeg.output.min) : amount;
-                const quota = await this.resolveSendQuota(asset, cachedReceived, new BigNumber(cached.value.feeRate));
+                const quota = await this.resolveSendQuota(asset, cachedReceived);
                 return { ...cached.value, sendQuota: quota, sendFee: quota.signature.length > 0 ? quota.feeRate : cached.value.feeRate };
             }
 
@@ -1330,7 +1330,7 @@ export namespace Router {
             if (!picked)
                 throw new Error('Failed to find a route for this swap');
 
-            const sendQuota = await this.resolveSendQuota(asset, requirement, picked.feeRate);
+            const sendQuota = await this.resolveSendQuota(asset, requirement);
             const quote: BridgeQuote = {
                 hash: picked.hash,
                 chain: picked.chain,
@@ -1346,40 +1346,38 @@ export namespace Router {
             Swaps.bridgeCache[key] = { time: Date.now(), value: { ...quote, sendQuota: NoSendQuota, sendFee: picked.feeRate.toFixed() } };
             return quote;
         }
-        private static async resolveSendQuota(asset: AssetId, amount: BigNumber | null, maxFeeRate: BigNumber): Promise<SendQuota> {
-            let best: SendQuota = NoSendQuota;
-            let previous: string | null = null;
+        private static async resolveSendQuota(asset: AssetId, amount: BigNumber | null): Promise<SendQuota> {
             for (let attempt = 0; attempt < 3; attempt++) {
-                if (attempt > 0)
-                    await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+                if (attempt > 0) {
+                    const { promise, resolve } = Promise.withResolvers<void>();
+                    setTimeout(resolve, 1500);
+                    await promise;
+                }
 
-                let round: string | null = null;
                 try {
                     const feeQuotes = await RPC.estimateBridgeFee(asset, amount?.toFixed() ?? null);
                     const tip = feeQuotes?.tip ?? new BigNumber(0);
-                    const quotes = Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : [];
-                    for (const quote of quotes) {
-                        if (typeof quote.signature != 'string' || quote.signature.length < 1 || quote.fee == null || !quote.fee.isFinite() || !quote.fee.gt(0) || quote.fee.gt(maxFeeRate))
+                    const candidates: SendQuota[] = [ ];
+                    for (const quote of Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : []) {
+                        if (typeof quote.signature != 'string' || quote.signature.length < 1 || quote.fee == null || !quote.fee.isFinite() || !quote.fee.gt(0))
                             continue;
 
                         if (quote.expiry_block_number == null || !quote.expiry_block_number.gt(tip))
                             continue;
 
-                        round = quote.signature;
-                        if (best.signature.length < 1 || quote.fee.lt(new BigNumber(best.feeRate)))
-                            best = { signature: quote.signature, blockNumber: quote.expiry_block_number.toFixed(), feeRate: quote.fee.toFixed() };
+                        candidates.push({ signature: quote.signature, blockNumber: quote.expiry_block_number.toFixed(), feeRate: quote.fee.toFixed() });
+                    }
+
+                    if (candidates.length > 0) {
+                        candidates.sort((a, b) => new BigNumber(a.feeRate).comparedTo(new BigNumber(b.feeRate)) ?? 0);
+                        return candidates[Math.floor(candidates.length / 2)];
                     }
                 } catch (exception) {
                     Log.error('relay', `failed resolving send fee quote (asset: ${asset.id}):`, exception);
                 }
-
-                if (round != null && round == previous)
-                    break;
-
-                previous = round ?? previous;
             }
 
-            return best;
+            return NoSendQuota;
         }
         static async book(args: { contract?: string, asset?: string | number, amount?: string | number, publicKey?: string, referral?: string }, _response?: FastifyReply, meta?: CallMeta): Promise<SwapReference> {
             const limit: BookingAcquisition = BookingRateLimit.acquireBooking(meta != null ? meta.ip : null);
