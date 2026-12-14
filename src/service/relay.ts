@@ -1143,18 +1143,6 @@ export namespace Router {
         }
         static async getBooking(args: Record<string, any>): Promise<Booking> {
             const contract = await this.contract();
-            if (args.id != null) {
-                const id = Common.u256(args.id);
-                if (id == null)
-                    throw new Error('Booking id is not a valid id');
-
-                const booking = await Exchange.getBookingById(id);
-                if (booking == null)
-                    throw new Error('Booking not found');
-
-                return booking;
-            }
-
             if (typeof args.asset != 'string' && typeof args.asset != 'number')
                 throw new Error('Asset is required');
 
@@ -1170,8 +1158,13 @@ export namespace Router {
             if (amount == null || !amount.gt(0))
                 throw new Error('Amount must be a positive decimal');
 
-            const booking = await Exchange.getBookingByHandle(assetId, amount.decimalPlaces(contract.parameters.depositPrecision ?? 6, BigNumber.ROUND_DOWN), null);
-            if (booking == null)
+            const exactAmount = amount.decimalPlaces(contract.parameters.depositPrecision ?? 6, BigNumber.ROUND_DOWN);
+            const id = args.id == null ? null : Common.u256(args.id);
+            if (args.id != null && id == null)
+                throw new Error('Booking id is not a valid id');
+
+            const booking = id == null ? await Exchange.getBookingByHandle(assetId, exactAmount, null) : await Exchange.getBookingById(id);
+            if (booking == null || (id != null && (assetId.toString().toLowerCase() != booking.assetId.toString().toLowerCase() || !booking.amount.eq(exactAmount))))
                 throw new Error('Booking not found');
 
             return booking;
