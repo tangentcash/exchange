@@ -427,8 +427,6 @@ namespace block
 		real320 reserve_delta_of(const address&in, const uint256&in) const;
 		payable payments_from(const address&in) const;
 		payable payments_to(const address&in) const;
-		payable reservations_from(const address&in) const;
-		payable reservations_to(const address&in) const;
 	}
 }
 namespace real320 { real320 enan(); }

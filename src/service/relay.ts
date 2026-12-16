@@ -3,9 +3,9 @@ import { Log } from '../logging';
 import { Connection, Cursor, Notification, Exchange, PriceDescriptors, RouterPath, TimeCursor, NotificationData, Sequencer } from './exchange';
 import { FastifyInstance } from 'fastify/types/instance';
 import { Blockchain, BlockchainInfo } from './blockchain';
-import { AggregatedLevel, AggregatedLog, AggregatedPair, Contract, ContractType, Order, Pool, DelegatedPool, PseudoDelegatedPool, PseudoDelegatedState, Balance } from '../types';
+import { AggregatedLevel, AggregatedLog, AggregatedPair, Contract, ContractType, Order, OrderSide, Pool, DelegatedPool, PseudoDelegatedPool, PseudoDelegatedState, Balance } from '../types';
 import { Peers } from './peers';
-import { Quotes } from './market';
+import { Quotes, symbolOf } from './market';
 import { Common } from '../common';
 import { Booking, BookingStatus, BookingSwap, AmsParameters, SpendMessageParams, RespendMessageParams, SendQuota, NoSendQuota } from '../types';
 import { BookingAcquisition, BookingLimits, BookingRateLimit } from './ratelimit';
@@ -61,6 +61,60 @@ export type BridgeQuote = BridgeSelection & {
     sendQuota: SendQuota,
     sendFee: string
 }
+
+export type SwapQuoteAsset = {
+    symbol: string,
+    handle: string,
+    id: string,
+    chain: string
+}
+
+export type SwapQuoteLeg = {
+    from: string,
+    to: string,
+    price: string,
+    minOut: string,
+    maxOut: string
+}
+
+export type SwapQuoteMethod = {
+    available: boolean,
+    reason: string | null,
+    hops: number,
+    fillable: boolean,
+    route: SwapQuoteLeg[],
+    receive: string | null,
+    receiveMin: string | null,
+    rate: string | null,
+    priceImpact: string | null
+}
+
+export type SwapQuoteOnchain = SwapQuoteMethod & {
+    note: string,
+    networkFee: { asset: string, gasPrice: string }
+}
+
+export type SwapQuoteCrosschain = SwapQuoteMethod & {
+    note: string,
+    via: { lock: string, settle: string, release: string },
+    bridge: { hash: string, chain: string, feeRate: string, supply: string | null, master: string | null } | null,
+    sendFee: { asset: string, amount: string, expiresBlock: string | null },
+    sendFeeCost: { asset: string, amount: string, worst: string } | null,
+    net: { receive: string | null, receiveMin: string | null },
+    depositPrecision: number | null,
+    validityBlocks: number | null,
+    routingPolicy: string | null
+}
+
+export type SwapQuoteEstimation = {
+    from: SwapQuoteAsset,
+    to: SwapQuoteAsset,
+    amount: string,
+    slippage: string,
+    expiresIn: number
+}
+
+export type SwapQuoteResult = (SwapQuoteEstimation & { mode: 'onchain' } & SwapQuoteOnchain) | (SwapQuoteEstimation & { mode: 'crosschain' } & SwapQuoteCrosschain)
 
 class Result {
     static data(result: any, id?: string) {
@@ -596,6 +650,20 @@ export namespace Router {
             Channel.register(server, 'get', '/account/delegations', Account, Account.getDelegations);
             Channel.register(server, 'get', '/account/tiers', Account, Account.getTiers);
         }
+        private static async accountOf(args: AccountQuery): Promise<{ id: Uint256, address: string, resync: boolean } | null> {
+            if (typeof args.id == 'string' || typeof args.id == 'number') {
+                const id = new Uint256(args.id);
+                const result = await Exchange.getAccountHashById(id);
+                if (result != null)
+                    return { id: id, address: Signing.encodeAddress(result) || '', resync: args.resync || false };
+            } else if (typeof args.account == 'string') {
+                const account = args.account;
+                const result = await Exchange.getAccountIdByAddress(account, false);
+                if (result != null)
+                    return { id: result, address: account, resync: args.resync || false };
+            }
+            return null;
+        }
         static async getBalances(args: AccountQuery): Promise<{ asset: AssetId, unavailable: BigNumber, available: BigNumber, price: BigNumber | null }[]> {
             const account = await this.accountOf(args);
             if (!account)
@@ -700,20 +768,6 @@ export namespace Router {
 
             return { id: account.id.toInteger(), account: account.address };
         }
-        private static async accountOf(args: AccountQuery): Promise<{ id: Uint256, address: string, resync: boolean } | null> {
-            if (typeof args.id == 'string' || typeof args.id == 'number') {
-                const id = new Uint256(args.id);
-                const result = await Exchange.getAccountHashById(id);
-                if (result != null)
-                    return { id: id, address: Signing.encodeAddress(result) || '', resync: args.resync || false };
-            } else if (typeof args.account == 'string') {
-                const account = args.account;
-                const result = await Exchange.getAccountIdByAddress(account, false);
-                if (result != null)
-                    return { id: result, address: account, resync: args.resync || false };
-            }
-            return null;
-        }
         static async balancesOf(account: { id: Uint256, address: string, resync?: boolean }): Promise<Balance[]> {
             let syncedBalances = account.resync ? null : await Exchange.getSyncedAccountBalancesByAccountId(account.id);
             if (!syncedBalances) {
@@ -730,8 +784,8 @@ export namespace Router {
     export class Swaps {
         private static bridgeCache: Record<string, { time: number, value: BridgeQuote }> = { };
         private static witnessCache: Record<string, { time: number, value: string[] }> = { };
+        private static estimateCache: Record<string, { time: number, value: SwapQuoteResult }> = { };
         private static readonly resolverTtl = 15_000;
-
         constructor(server: FastifyInstance) {
             Channel.register(server, 'get', '/swaps', Swaps, Swaps.getBooking);
             Channel.register(server, 'get', '/swaps/history', Swaps, Swaps.getHistory);
@@ -740,19 +794,13 @@ export namespace Router {
             Channel.register(server, 'post', '/swaps/preview', Swaps, Swaps.preview);
             Channel.register(server, 'post', '/swaps/respend', Swaps, Swaps.respend);
             Channel.register(server, 'get', '/swaps/quote', Swaps, Swaps.getQuote);
+            Channel.register(server, 'get', '/swaps/estimation', Swaps, Swaps.getEstimation);
         }
         private static sequencer(): Sequencer {
             const sequencer = Exchange.sequencer;
             if (sequencer == null)
                 throw new Error('Signer is not configured; the exchange cannot execute swap requests');
             return sequencer;
-        }
-        private static async contract(): Promise<Contract<AmsParameters>> {
-            const contract = await Exchange.getAmsContract();
-            if (contract == null)
-                throw new Error('AMS contract is not registered');
-
-            return contract;
         }
         private static rawBytesToHex(value: unknown): string | null {
             if (typeof value == 'string') {
@@ -927,13 +975,6 @@ export namespace Router {
             this.writeQuotaMessage(message, params.quota);
             return message.data;
         }
-        private static async constCall(contractAccount: string, method: string, args: unknown[]): Promise<unknown> {
-            const receipt = await RPC.callTransaction(new AssetId(), Exchange.sequencer?.address ?? '', contractAccount, method, args);
-            if (receipt == null)
-                throw new Error(`constant call ${method} returned no receipt`);
-
-            return receipt.result;
-        }
         private static buildCall(options: SwapExecution, nonce: Uint256, gasPrice: BigNumber, gasLimit: Uint256): Stream {
             const transaction = {
                 signature: new Hashsig(),
@@ -959,12 +1000,6 @@ export namespace Router {
             SchemaUtil.store(stream, { ...transaction, signature: signature }, new Transactions.Call());
             return stream;
         }
-        private static async sequencerNonce(): Promise<Uint256> {
-            return new Uint256((await RPC.getNextAccountNonce(this.sequencer().address))?.toString());
-        }
-        private static async sequencerGasPrice(): Promise<BigNumber> {
-            return new BigNumber((await RPC.getGasPrice(new AssetId(), 0.95))?.price.toString() || 0);
-        }
         private static nextBlockSignal(): Promise<void> {
             return new Promise((resolve) => {
                 const off = Blockchain.addBlockListener(() => {
@@ -976,6 +1011,68 @@ export namespace Router {
                     resolve();
                 }, 2_000);
             });
+        }
+        private static recordOf(value: unknown): Record<string, unknown> | null {
+            return typeof value == 'object' && value != null && !Array.isArray(value) ? value as Record<string, unknown> : null;
+        }
+        private static arrayOf(value: unknown): unknown[] {
+            return Array.isArray(value) ? value : [];
+        }
+        private static textOf(value: unknown): string | null {
+            return typeof value == 'string' ? value : (typeof value == 'number' ? String(value) : null);
+        }
+        private static stringsOf(value: unknown): string[] {
+            return Swaps.arrayOf(value).filter((entry): entry is string => typeof entry == 'string' && entry.length > 0);
+        }
+        private static parseToken(spec: unknown, label: string): AssetId {
+            if (typeof spec != 'string' && typeof spec != 'number')
+                throw new Error(label + ' is required (CHAIN, CHAIN:TOKEN or CHAIN:TOKEN:CONTRACT_ADDRESS)');
+
+            const text = String(spec).trim();
+            if (text.length < 1)
+                throw new Error(label + ' is required (CHAIN, CHAIN:TOKEN or CHAIN:TOKEN:CONTRACT_ADDRESS)');
+
+            if (/^0x[0-9a-fA-F]{1,64}$/.test(text) || /^[0-9]+$/.test(text)) {
+                const asset = new AssetId(text);
+                if (!asset.isValid())
+                    throw new Error(label + ' is not a valid asset id');
+
+                return asset;
+            }
+
+            const segments = text.split(':');
+            if (segments.length > 3 || segments[0].length < 1 || (segments.length > 1 && segments[1].length < 1))
+                throw new Error(label + ' must be CHAIN, CHAIN:TOKEN or CHAIN:TOKEN:CONTRACT_ADDRESS');
+
+            return AssetId.fromHandle(segments[0], segments.length > 1 ? segments[1] : undefined, segments.length > 2 && segments[2].length > 0 ? segments[2] : undefined);
+        }
+        private static describeAsset(asset: AssetId): SwapQuoteAsset {
+            return {
+                symbol: symbolOf(asset),
+                handle: asset.handle.length > 0 ? asset.handle : Chain.policy.TOKEN_NAME,
+                id: asset.id,
+                chain: asset.chain != null ? asset.chain : Chain.policy.TOKEN_NAME
+            };
+        }
+        private static async contract(): Promise<Contract<AmsParameters>> {
+            const contract = await Exchange.getAmsContract();
+            if (contract == null)
+                throw new Error('AMS contract is not registered');
+
+            return contract;
+        }
+        private static async constCall(contractAccount: string, method: string, args: unknown[]): Promise<unknown> {
+            const receipt = await RPC.callTransaction(new AssetId(), Exchange.sequencer?.address ?? '', contractAccount, method, args);
+            if (receipt == null)
+                throw new Error(`constant call ${method} returned no receipt`);
+
+            return receipt.result;
+        }
+        private static async sequencerNonce(): Promise<Uint256> {
+            return new Uint256((await RPC.getNextAccountNonce(this.sequencer().address))?.toString());
+        }
+        private static async sequencerGasPrice(): Promise<BigNumber> {
+            return new BigNumber((await RPC.getGasPrice(new AssetId(), 0.95))?.price.toString() || 0);
         }
         private static async execute(options: SwapExecution): Promise<string | null> {
             const sequencer = this.sequencer();
@@ -1141,6 +1238,62 @@ export namespace Router {
                 callArgs: [depositHash, bridgeHash, args.routingAddress, encodePath(tokenPath), encodePath(feePath), this.encodeQuotaArguments(quota), ByteUtil.hexStringToUint8Array(signature)]
             };
         }
+        private static async witnessAddresses(chain: string): Promise<string[]> {
+            const cached = Swaps.witnessCache[chain];
+            if (cached != null && Date.now() - cached.time < Swaps.resolverTtl)
+                return cached.value;
+
+            const ams = await Exchange.getAmsContract();
+            const addresses: string[] = [];
+            for (const raw of Swaps.arrayOf(await RPC.getWitnessAccounts(ams?.account ?? '', 0, 64))) {
+                const row = Swaps.recordOf(raw);
+                if (Swaps.textOf(row?.['purpose']) != 'bridge')
+                    continue;
+                if (chain.length > 0 && Swaps.textOf(Swaps.recordOf(row?.['asset'])?.['chain']) != chain)
+                    continue;
+
+                for (const value of Swaps.stringsOf(row?.['addresses'])) {
+                    if (!addresses.includes(value))
+                        addresses.push(value);
+                }
+            }
+
+            Swaps.witnessCache[chain] = { time: Date.now(), value: addresses };
+            return addresses;
+        }
+        private static async resolveSendQuota(asset: AssetId, amount: BigNumber | null): Promise<SendQuota> {
+            for (let attempt = 0; attempt < 9; attempt++) {
+                if (attempt > 0) {
+                    const { promise, resolve } = Promise.withResolvers<void>();
+                    setTimeout(resolve, 500);
+                    await promise;
+                }
+
+                try {
+                    const feeQuotes = await RPC.estimateBridgeFee(asset, amount?.toFixed() ?? null);
+                    const tip = feeQuotes?.tip ?? new BigNumber(0);
+                    const candidates: SendQuota[] = [ ];
+                    for (const quote of Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : []) {
+                        if (typeof quote.signature != 'string' || quote.signature.length < 1 || quote.fee == null || !quote.fee.isFinite() || !quote.fee.gt(0))
+                            continue;
+
+                        if (quote.expiry_block_number == null || !quote.expiry_block_number.gt(tip))
+                            continue;
+
+                        candidates.push({ signature: quote.signature, blockNumber: quote.expiry_block_number.toFixed(), feeRate: quote.fee.toFixed() });
+                    }
+
+                    if (candidates.length > 0) {
+                        candidates.sort((a, b) => new BigNumber(a.feeRate).comparedTo(new BigNumber(b.feeRate)) ?? 0);
+                        return candidates[Math.floor(candidates.length / 2)];
+                    }
+                } catch (exception) {
+                    Log.error('relay', `failed resolving send fee quote (asset: ${asset.id}):`, exception);
+                }
+            }
+
+            return NoSendQuota;
+        }
         static async getBooking(args: Record<string, any>): Promise<Booking> {
             const contract = await this.contract();
             if (typeof args.asset != 'string' && typeof args.asset != 'number')
@@ -1194,41 +1347,6 @@ export namespace Router {
             }
 
             return await Exchange.getBookings(Cursor.page(args.page || 0), keys.length > 0 ? keys : null, statuses.length > 0 ? statuses : null);
-        }
-        private static recordOf(value: unknown): Record<string, unknown> | null {
-            return typeof value == 'object' && value != null && !Array.isArray(value) ? value as Record<string, unknown> : null;
-        }
-        private static arrayOf(value: unknown): unknown[] {
-            return Array.isArray(value) ? value : [];
-        }
-        private static textOf(value: unknown): string | null {
-            return typeof value == 'string' ? value : (typeof value == 'number' ? String(value) : null);
-        }
-        private static stringsOf(value: unknown): string[] {
-            return Swaps.arrayOf(value).filter((entry): entry is string => typeof entry == 'string' && entry.length > 0);
-        }
-        private static async witnessAddresses(chain: string): Promise<string[]> {
-            const cached = Swaps.witnessCache[chain];
-            if (cached != null && Date.now() - cached.time < Swaps.resolverTtl)
-                return cached.value;
-
-            const ams = await Exchange.getAmsContract();
-            const addresses: string[] = [];
-            for (const raw of Swaps.arrayOf(await RPC.getWitnessAccounts(ams?.account ?? '', 0, 64))) {
-                const row = Swaps.recordOf(raw);
-                if (Swaps.textOf(row?.['purpose']) != 'bridge')
-                    continue;
-                if (chain.length > 0 && Swaps.textOf(Swaps.recordOf(row?.['asset'])?.['chain']) != chain)
-                    continue;
-
-                for (const value of Swaps.stringsOf(row?.['addresses'])) {
-                    if (!addresses.includes(value))
-                        addresses.push(value);
-                }
-            }
-
-            Swaps.witnessCache[chain] = { time: Date.now(), value: addresses };
-            return addresses;
         }
         static async getQuote(args: { assetOut?: unknown, amount?: unknown, assetIn?: unknown, slippage?: unknown }): Promise<BridgeQuote> {
             if (typeof args.assetOut != 'string' && typeof args.assetOut != 'number')
@@ -1338,39 +1456,6 @@ export namespace Router {
             };
             Swaps.bridgeCache[key] = { time: Date.now(), value: { ...quote, sendQuota: NoSendQuota, sendFee: picked.feeRate.toFixed() } };
             return quote;
-        }
-        private static async resolveSendQuota(asset: AssetId, amount: BigNumber | null): Promise<SendQuota> {
-            for (let attempt = 0; attempt < 3; attempt++) {
-                if (attempt > 0) {
-                    const { promise, resolve } = Promise.withResolvers<void>();
-                    setTimeout(resolve, 1500);
-                    await promise;
-                }
-
-                try {
-                    const feeQuotes = await RPC.estimateBridgeFee(asset, amount?.toFixed() ?? null);
-                    const tip = feeQuotes?.tip ?? new BigNumber(0);
-                    const candidates: SendQuota[] = [ ];
-                    for (const quote of Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : []) {
-                        if (typeof quote.signature != 'string' || quote.signature.length < 1 || quote.fee == null || !quote.fee.isFinite() || !quote.fee.gt(0))
-                            continue;
-
-                        if (quote.expiry_block_number == null || !quote.expiry_block_number.gt(tip))
-                            continue;
-
-                        candidates.push({ signature: quote.signature, blockNumber: quote.expiry_block_number.toFixed(), feeRate: quote.fee.toFixed() });
-                    }
-
-                    if (candidates.length > 0) {
-                        candidates.sort((a, b) => new BigNumber(a.feeRate).comparedTo(new BigNumber(b.feeRate)) ?? 0);
-                        return candidates[Math.floor(candidates.length / 2)];
-                    }
-                } catch (exception) {
-                    Log.error('relay', `failed resolving send fee quote (asset: ${asset.id}):`, exception);
-                }
-            }
-
-            return NoSendQuota;
         }
         static async book(args: { contract?: string, asset?: string | number, amount?: string | number, publicKey?: string, referral?: string }, _response?: FastifyReply, meta?: CallMeta): Promise<SwapReference> {
             const limit: BookingAcquisition = BookingRateLimit.acquireBooking(meta != null ? meta.ip : null);
@@ -1602,13 +1687,236 @@ export namespace Router {
 
             return { transaction: transaction };
         }
+        static async getEstimation(args: { mode?: unknown, from?: unknown, to?: unknown, amount?: unknown, slippage?: unknown }): Promise<SwapQuoteResult> {
+            const mode = args.mode;
+            if (mode != 'onchain' && mode != 'crosschain')
+                throw new Error('mode is required (onchain or crosschain)');
+
+            const fromAsset = this.parseToken(args.from, 'from');
+            const toAsset = this.parseToken(args.to, 'to');
+            const amount = args.amount != null ? Common.bn(args.amount) ?? null : null;
+            if (amount == null || !amount.isFinite() || !amount.gt(0))
+                throw new Error('amount must be a positive decimal');
+
+            const slippage = args.slippage != null ? Common.bn(args.slippage) ?? null : new BigNumber('0.005');
+            if (slippage == null || !slippage.isFinite() || slippage.lt(0) || slippage.gte(1))
+                throw new Error('slippage must be a fraction within [0; 1) (e.g. 0.005 for 0.5%)');
+
+            const [assetIdIn, assetIdOut] = await Promise.all([
+                Exchange.getAssetIdByHash(fromAsset, 'untrusted'),
+                Exchange.getAssetIdByHash(toAsset, 'untrusted')
+            ]);
+            if (assetIdIn == null)
+                throw new Error('Asset not found: ' + fromAsset.handle);
+
+            if (assetIdOut == null)
+                throw new Error('Asset not found: ' + toAsset.handle);
+
+            if (assetIdIn.eq(assetIdOut))
+                throw new Error('Cannot swap an asset into itself');
+
+            const key = mode + '|' + assetIdIn.toCompactHex() + '|' + assetIdOut.toCompactHex() + '|' + amount.toFixed() + '|' + slippage.toFixed();
+            const cached = Swaps.estimateCache[key];
+            if (cached != null && Date.now() - cached.time < Swaps.resolverTtl)
+                return cached.value;
+
+            const estimation: SwapQuoteEstimation = {
+                from: this.describeAsset(fromAsset),
+                to: this.describeAsset(toAsset),
+                amount: amount.toFixed(),
+                slippage: slippage.toFixed(),
+                expiresIn: Swaps.resolverTtl / 1000
+            };
+
+            let bridge: BridgeQuote | null = null;
+            let ams: Contract<AmsParameters> | null = null;
+            let crossReason: string | null = null;
+            let best: RouterPath | null = null;
+            if (mode == 'onchain') {
+                const paths = await Exchange.getRoutingPathsByAssetIds(assetIdIn, assetIdOut, amount, slippage, 6);
+                best = paths.length > 0 ? paths[0] : null;
+            } else if (fromAsset.chain == Chain.policy.TOKEN_NAME && toAsset.chain == Chain.policy.TOKEN_NAME) {
+                crossReason = 'Both assets are native to the Tangent network — the swap settles on-chain';
+            } else {
+                ams = await Exchange.getAmsContract();
+                if (ams == null) {
+                    crossReason = 'Cross-chain swaps are not offered on this node';
+                } else {
+                    try {
+                        bridge = await Swaps.getQuote({ assetOut: toAsset.id, amount: amount.toFixed(), assetIn: fromAsset.id, slippage: slippage.toFixed() });
+                        best = bridge.path != null && bridge.path.length > 0 ? bridge.path[0] : null;
+                    } catch (exception) {
+                        crossReason = exception instanceof Error && exception.message.length > 0 ? exception.message : 'Cross-chain swap is not available';
+                    }
+                }
+            }
+            const last = best != null ? best[best.length - 1] : null;
+            const grossOut = last != null ? (last.output.max.gt(0) ? last.output.max : last.output.min) : null;
+            const worstOut = last != null ? (last.output.min.gt(0) ? last.output.min : last.output.max) : null;
+            const capped = best != null ? best.some((leg) => leg.capped === true) : false;
+
+            let priceImpact: string | null = null;
+            if (best != null && grossOut != null && grossOut.gt(0)) {
+                const spotAmount = amount.dividedBy(10_000);
+                const spotPaths = await Exchange.getRoutingPathsByAssetIds(assetIdIn, assetIdOut, spotAmount, new BigNumber(0), 6);
+                const spotBest = spotPaths.length > 0 ? spotPaths[0] : null;
+                const spotLast = spotBest != null ? spotBest[spotBest.length - 1] : null;
+                const spotOut = spotLast != null ? (spotLast.output.max.gt(0) ? spotLast.output.max : spotLast.output.min) : null;
+                if (spotOut != null && spotOut.gt(0))
+                    priceImpact = new BigNumber(1).minus(grossOut.dividedBy(amount).dividedBy(spotOut.dividedBy(spotAmount))).toFixed(8);
+            }
+
+            const route: SwapQuoteLeg[] = best != null ? best.map((leg) => {
+                const buying = leg.side == OrderSide.Buy;
+                const legIn = buying ? leg.pair.secondaryAsset : leg.pair.primaryAsset;
+                const legOut = buying ? leg.pair.primaryAsset : leg.pair.secondaryAsset;
+                const maxIn = leg.input.max;
+                const maxOut = leg.output.max.gt(0) ? leg.output.max : leg.output.min;
+                return {
+                    from: legIn != null ? symbolOf(legIn.hash) : '?',
+                    to: legOut != null ? symbolOf(legOut.hash) : '?',
+                    price: maxIn.gt(0) ? maxOut.dividedBy(maxIn).toFixed(18) : '0',
+                    minOut: leg.output.min.toFixed(),
+                    maxOut: maxOut.toFixed()
+                };
+            }) : [];
+            const receive = grossOut != null ? grossOut.toFixed() : null;
+            const receiveMin = worstOut != null ? worstOut.toFixed() : null;
+            const rate = grossOut != null ? grossOut.dividedBy(amount).toFixed(18) : null;
+
+            if (mode == 'onchain') {
+                const gas = await RPC.getGasPrice(new AssetId(), 0.95);
+                const onchain: SwapQuoteOnchain = {
+                    available: best != null,
+                    reason: best != null ? null : 'No liquidity route between these assets on Tangent',
+                    hops: best != null ? best.length : 0,
+                    fillable: best != null && !capped,
+                    route: route,
+                    receive: receive,
+                    receiveMin: receiveMin,
+                    rate: rate,
+                    priceImpact: priceImpact,
+                    note: 'Assumes holding ' + symbolOf(fromAsset) + ' on the Tangent network; the swap transaction pays a network fee in ' + Chain.policy.TOKEN_NAME + ' (gasPrice x gas used).',
+                    networkFee: { asset: Chain.policy.TOKEN_NAME, gasPrice: gas?.price != null ? gas.price.toFixed() : '0' }
+                };
+                const result: SwapQuoteResult = { ...estimation, mode: 'onchain' as const, ...onchain };
+                Swaps.estimateCache[key] = { time: Date.now(), value: result };
+                return result;
+            }
+
+            const baseAsset = AssetId.fromHandle(toAsset.chain != null && toAsset.chain.length > 0 ? toAsset.chain : Chain.policy.TOKEN_NAME);
+            const crosschain: SwapQuoteCrosschain = {
+                available: false,
+                reason: crossReason,
+                hops: 0,
+                fillable: false,
+                route: [],
+                receive: null,
+                receiveMin: null,
+                rate: null,
+                priceImpact: null,
+                note: 'Deposit ' + symbolOf(fromAsset) + ' on ' + (fromAsset.chain != null && fromAsset.chain != Chain.policy.TOKEN_NAME ? fromAsset.chain : Chain.policy.TOKEN_NAME) + ' (the source chain fee is paid by the sender at deposit time and is not included here); ' + symbolOf(toAsset) + ' is released on ' + (toAsset.chain != null ? toAsset.chain : Chain.policy.TOKEN_NAME) + ' with the destination network fee deducted from the output.',
+                via: {
+                    lock: fromAsset.chain != null ? fromAsset.chain : Chain.policy.TOKEN_NAME,
+                    settle: Chain.policy.TOKEN_NAME,
+                    release: toAsset.chain != null ? toAsset.chain : Chain.policy.TOKEN_NAME
+                },
+                bridge: bridge != null ? { hash: bridge.hash, chain: bridge.chain, feeRate: bridge.feeRate, supply: bridge.supply, master: bridge.master } : null,
+                sendFee: { asset: symbolOf(baseAsset), amount: '0', expiresBlock: null },
+                sendFeeCost: null,
+                net: { receive: null, receiveMin: null },
+                depositPrecision: ams != null ? ams.parameters.depositPrecision : null,
+                validityBlocks: ams != null ? ams.parameters.bookValidityBlocks : null,
+                routingPolicy: bridge != null ? bridge.routingPolicy : null
+            };
+
+            if (bridge != null) {
+                const feeRate = Common.bn(bridge.feeRate) ?? new BigNumber(0);
+                const quotedFee = Common.bn(bridge.sendFee);
+                const sendFeeAmount = quotedFee != null && quotedFee.isFinite() && quotedFee.gt(0) ? quotedFee : feeRate;
+                crosschain.sendFee = {
+                    asset: symbolOf(baseAsset),
+                    amount: sendFeeAmount.toFixed(),
+                    expiresBlock: bridge.sendQuota.signature.length > 0 ? bridge.sendQuota.blockNumber : null
+                };
+
+                if (best != null) {
+                    crosschain.available = true;
+                    crosschain.hops = best.length;
+                    crosschain.fillable = !capped;
+                    crosschain.route = route;
+                    crosschain.receive = receive;
+                    crosschain.receiveMin = receiveMin;
+                    crosschain.rate = rate;
+                    crosschain.priceImpact = priceImpact;
+
+                    if (sendFeeAmount.gt(0) && grossOut != null) {
+                        let feeCost: BigNumber | null = null;
+                        if (baseAsset.equals(toAsset)) {
+                            feeCost = sendFeeAmount;
+                        } else {
+                            const baseId = await Exchange.getAssetIdByHash(baseAsset, 'untrusted');
+                            if (baseId != null) {
+                                const feePaths = await Exchange.getRoutingPathsByAssetIds(assetIdOut, baseId, grossOut, slippage, 6);
+                                const feePath = feePaths.length > 0 ? feePaths[0] : null;
+                                const feeLast = feePath != null ? feePath[feePath.length - 1] : null;
+                                const feeIn = feePath != null ? feePath[0].input.max : null;
+                                const feeOut = feeLast != null ? (feeLast.output.max.gt(0) ? feeLast.output.max : feeLast.output.min) : null;
+                                if (feeIn != null && feeOut != null && feeOut.gt(0))
+                                    feeCost = sendFeeAmount.multipliedBy(feeIn).dividedBy(feeOut);
+                            }
+                        }
+
+                        if (feeCost != null) {
+                            const worstFeeCost = slippage.gt(0) ? feeCost.dividedBy(new BigNumber(1).minus(slippage)) : feeCost;
+                            crosschain.sendFeeCost = { asset: symbolOf(toAsset), amount: feeCost.toFixed(), worst: worstFeeCost.toFixed() };
+                            const netOut = grossOut.minus(feeCost);
+                            const netMin = worstOut != null ? worstOut.minus(worstFeeCost) : null;
+                            crosschain.net.receive = netOut.gt(0) ? netOut.toFixed() : '0';
+                            crosschain.net.receiveMin = netMin != null && netMin.gt(0) ? netMin.toFixed() : '0';
+                            if (!netOut.gt(0)) {
+                                crosschain.available = false;
+                                crosschain.reason = 'Output is too small to cover the ' + symbolOf(baseAsset) + ' destination network fee (~' + feeCost.toFixed() + ' ' + symbolOf(toAsset) + ')';
+                            }
+                        } else {
+                            crosschain.available = false;
+                            crosschain.reason = 'No market route to convert ' + symbolOf(toAsset) + ' into ' + symbolOf(baseAsset) + ' to pay the destination network fee';
+                        }
+                    } else {
+                        crosschain.net.receive = receive;
+                        crosschain.net.receiveMin = receiveMin;
+                    }
+                } else if (crosschain.reason == null)
+                    crosschain.reason = 'No liquidity route between these assets on Tangent';
+            }
+
+            const result: SwapQuoteResult = { ...estimation, mode: 'crosschain' as const, ...crosschain };
+            Swaps.estimateCache[key] = { time: Date.now(), value: result };
+            return result;
+        }
     }
 
     export class Channel {
         static routes: Record<string, { context: any, callback: (args?: any, response?: FastifyReply, meta?: CallMeta) => Promise<any> }> = { };
-
         constructor(server: FastifyInstance) {
             server.get('/', { websocket: true }, Relay.channelable(Channel, Channel.message));
+        }
+        static register(server: FastifyInstance, method: 'get' | 'post', path: string, context: any, callback: (args?: any, response?: FastifyReply, meta?: CallMeta) => Promise<any>, asIs?: boolean): (args?: any, response?: FastifyReply, meta?: CallMeta) => Promise<any> {
+            switch (method) {
+                case 'get':
+                    server.get(path, Relay.callable(context, callback, asIs));
+                    break;
+                case 'post':
+                    server.post(path, Relay.callable(context, callback, asIs));
+                    break;
+                default:
+                    throw new Error("Illegal method");
+            }
+            Channel.routes[method + ':/' + path] = {
+                context: context,
+                callback: callback
+            };
+            return callback;
         }
         static async message(channel: ChannelNode, args: { id?: any, method: string, params: any }): Promise<any> {
             try {
@@ -1643,23 +1951,6 @@ export namespace Router {
             } catch (exception: any) {
                 return Result.error(exception, args.id);
             }
-        }
-        static register(server: FastifyInstance, method: 'get' | 'post', path: string, context: any, callback: (args?: any, response?: FastifyReply, meta?: CallMeta) => Promise<any>, asIs?: boolean): (args?: any, response?: FastifyReply, meta?: CallMeta) => Promise<any> {
-            switch (method) {
-                case 'get':
-                    server.get(path, Relay.callable(context, callback, asIs));
-                    break;
-                case 'post':
-                    server.post(path, Relay.callable(context, callback, asIs));
-                    break;
-                default:
-                    throw new Error("Illegal method");
-            }
-            Channel.routes[method + ':/' + path] = {
-                context: context,
-                callback: callback
-            };
-            return callback;
         }
     }
 }

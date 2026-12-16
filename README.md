@@ -40,6 +40,75 @@ _Oracle data is used to build the pricing charts and is available only on the ru
 *   **Tiered Fees:** Dynamic maker/taker fees based on volume and configurable exponents.
 *   **Maintenance Jobs:** Automated cleanup for orphaned assets and inactive trading pairs.
 
+### Relay API
+
+The relay (`src/service/relay.ts`) serves the public HTTP API and the websocket channel.
+
+**Conventions**
+*   Routes are registered per verb as GET or POST (below); GET takes parameters in the query string, POST in a JSON body. Every value — query or body — is JSON-decoded when possible (`amount=0.5` arrives as a number, handles as strings), and every route is callable over the websocket channel regardless of its verb. Responses use a single envelope: `{ "error": null, "result": … }` or `{ "error": "message", "result": null }` (plus `retryAfter` for rate-limited booking calls).
+*   **Assets** are referenced by handle (`CHAIN`, `CHAIN:TOKEN`, `CHAIN:TOKEN:CONTRACT_ADDRESS` — e.g. `BTC`, `ETH:USDC:0x…`, native `TAN`), compact-hex asset id, or internal numeric id. Parameter names indicate the expected form: `*Hash`/`handle` take a handle/asset id, while `chain`/`token`/`contractAddress` take split components (resolved via `AssetId.fromHandle`). **Ids** (`pairId`, `orderId`, `poolId`) are numeric (decimal or hex accepted).
+*   **Amounts/prices** are decimals; **`slippage`** is a fraction within `[0; 1]` (`0.005` = 0.5%); **`interval`** is in seconds; **`page`** is 0-based pagination. **Accounts** are addressed by `account` (Tangent address) or `id` (internal id), with optional `resync` to bypass cached balances.
+*   Stable data (global metrics, fully closed candle series) is served with long `Cache-Control` max-age headers.
+
+**Assets & chains**
+
+| Route | Params | Result |
+|---|---|---|
+| `GET /assets` | `base`? | bootstrap bundle: price descriptors, chain descriptors, contracts, tip, fiat rate |
+| `GET /asset/prices` | — | price descriptors per symbol |
+| `GET /asset/descriptors` | — | registered chains (divisibility, finality, token/composition/routing policies) |
+| `GET /asset/query` | `query` | asset handles matching a symbol/term |
+| `GET /asset` | one of `id` \| `handle` \| `chain`+`token`+`contractAddress` | internal id + asset resolution |
+
+**Market data**
+
+| Route | Params | Result |
+|---|---|---|
+| `GET /market` | `id` \| `accountId` | contract record |
+| `GET /contracts`, `GET /contract` | `type` (dex/dlp/ams/uap) | registered contracts |
+| `GET /market/metrics` | — | global counts and volume |
+| `GET /market/rate` | `base` | fiat rate for the base handle |
+| `GET /market/pairs` | — | aggregated pairs |
+| `GET /market/pair` | `primaryAssetHash`, `secondaryAssetHash`, `createIfNotExists`? | one pair |
+| `GET /market/pair/assets` | `pairId` | underlying assets of a pair |
+| `GET /market/pair/logs` | `pairId`, `page` | trade/activity log |
+| `GET /market/pair/price/series` | `pairId`, `interval`, `page` | candles `[time, volume, open, low, high, close]` |
+| `GET /market/pair/price/levels` | `pairId`, `levels` (≤128) | depth ask/bid (concentrated curves included) |
+| `GET /market/pools`, `GET /market/pool` | `page` / `id` | pools and best pools |
+| `GET /market/pools/delegated`, `GET /market/pool/delegated` | — / `id` | delegated pools |
+| `GET /market/assets` | `assetHash`, `liquidity`? | assets tradeable against one asset, optional DEX liquidity |
+| `GET /market/price` | `primaryAssetHash`, `secondaryAssetHash`, `interval`? | last price or TWAP |
+| `GET /market/price/history` | `assetHashes` (comma list), `interval`, `points` (≤31) | price history |
+| `GET /market/order` | `id` | one order |
+| `GET /market/paths` | `assetHashIn`, `assetHashOut`, `amountIn`, `slippage` | routed swap paths: per-hop legs with min/max output |
+
+**Accounts**
+
+| Route | Params | Result |
+|---|---|---|
+| `GET /account` | account | internal id resolution |
+| `GET /account/balances` | account, `resync`? | available/unavailable per asset + price |
+| `GET /account/orders` | account, `pairId`?, `active`?, `page` | orders |
+| `GET /account/pools` | account, `pairId`?, `active`?, `page` | pools |
+| `GET /account/pools/delegated` | account, `pairId`?, `active`?, `page` | delegated pools |
+| `GET /account/delegations` | account | delegation states |
+| `GET /account/tiers` | account, `pairId` | volume and maker/taker fee tiers per pair side |
+
+**Cross-chain swaps (AMS)**
+
+| Route | Params | Result |
+|---|---|---|
+| `GET /swaps` | `asset`, `amount`, `id`? | booking lookup (bookings are unique by asset + exact amount) |
+| `GET /swaps/history` | `publicKey`/`publicKeys`, `status`/`statuses`, `page` | booking history |
+| `GET /swaps/quote` | `assetOut`, `amount`?, `assetIn`?+`slippage`? (in/out asset ids or handles) | wallet-facing bridge selection: bridge instance and fee rates, signed send fee quota, routed on-chain path |
+| `POST /swaps` | `asset`, `amount`, `publicKey`, `referral`? | reserve a booking (rate-limited, see below); returns the exact booked `amount` |
+| `POST /swaps/preview` | `depositHash`, `bridgeHash`, `routingAddress`, `tokenPath`, `feePath`, `feeQuote`?, `signature` | simulated settlement: gas, output asset/amount |
+| `POST /swaps/spend` | same as preview | executes settlement (swap + bridge withdrawal) |
+| `POST /swaps/respend` | `depositHash`, `broadcastHash`, `bridgeHash`, `routingAddress`, `feeQuote`?, `signature` | retries a failed withdrawal |
+| `GET /swaps/estimation` | `mode`, `from`, `to`, `amount`, `slippage`? — see **Swap Estimation** below | cost quote of the requested settlement way with human-readable assets |
+
+**Websocket channel (`/`)** — one JSON message per call: `{ "id": …, "method": "get:/market/paths", "params": { … } }`, where the method is the HTTP verb plus the route path (`get:/…`, `post:/…`); the response is the same envelope with the request `id` echoed. `{"method": "post://", "params": {"accounts": ["<address>", …]}}` subscribes the connection to account-scoped notifications, pushed as `{ "notification": { "type", "data" } }`: `update:chain`, `update:contract`, `update:order`, `update:pool`, `update:delegated-pool`, `update:trade`, `update:level`, `update:booking`. The separate `/prices` websocket is the peer-to-peer price batch feed (exchange-to-exchange traffic, not a client API).
+
 ### Anti-DoS: Booking Rate Limits
 
 Swap booking submissions (`POST /swaps`, also via the websocket channel) are throttled with two in-memory scopes:
@@ -47,6 +116,18 @@ Swap booking submissions (`POST /swaps`, also via the websocket channel) are thr
 *   **Per user** — bookings per minute keyed by client address (`bookingsPerIpPerMinute`, default `1`).
 
 Configured in `relay.rateLimits` of `indexer.json`. Nothing is written to the database: client addresses live only as per-process salted SHA-256 hashes with sliding 60-second windows. When a limit is hit the relay rejects the call with a message and a structured `retryAfter` field (seconds until the next slot frees). Which address to trust is set by `relay.ipSource`: `direct` (default, socket address — use when no reverse proxy is in front, e.g. local/regtest instances; spoofing headers is then impossible), `x-real-ip` (nginx-fronted deployments), or `x-forwarded-for` (leftmost entry).
+
+### Swap Estimation
+
+`GET /swaps/estimation` quotes the full cost of swapping token A into token B for one settlement way, chosen by the caller — for external integrations that do not work with internal asset ids (complementing the wallet-facing `GET /swaps/quote`):
+
+*   **`mode`** — required, `onchain` or `crosschain`; anything else is rejected. The response is that one quote flattened at the top level, discriminated by the echoed `mode` field — an `onchain` result never carries bridge fields, a `crosschain` result never carries network-fee fields.
+*   **`from` / `to`** — human-readable token specs: `CHAIN` (`BTC`, `TAN`), `CHAIN:TOKEN` (`ETH:USDC`) or `CHAIN:TOKEN:CONTRACT_ADDRESS` (`ETH:USDC:0x...`); raw asset ids (hex/decimal) are accepted too. Specs resolve through `AssetId.fromHandle` into Tangent asset handles.
+*   **`amount`** — amount of the input asset. **`slippage`** — fraction within `[0; 1)` (default `0.005` = 0.5%), applied cumulatively along the route.
+*   **`mode=onchain`** — direct swap inside the Tangent network: route legs with per-leg execution price and min/max output, expected receive, worst receive within slippage, effective rate, price impact vs a near-zero-size reference fill, `fillable` (liquidity can fill the whole amount within slippage; swaps are all-or-none), and the current network `gasPrice` in TAN (the on-chain transaction fee is gasPrice x gas used, paid by the sender).
+*   **`mode=crosschain`** — atomic swap using Tangent as intermediary: lock the input on its source chain, swap through Tangent liquidity, release the output on the destination chain. Same route/receive fields plus the selected bridge, the destination network fee (`sendFee`, denominated in the destination chain base asset, signed-quote expiry included), that fee converted into units of the output asset (`sendFeeCost`, expected and worst), and `net` receive after the fee is deducted from the output. The source-chain lock fee is paid by the sender at deposit time and is not included. `depositPrecision`/`validityBlocks` expose the AMS booking constraints.
+
+`available`/`reason` explain any inability (no liquidity route, no bridge supply, output consumed by the destination fee, both assets native to Tangent, …). To compare settlement ways, request the same trade twice with each `mode`; each is cached for 15 seconds per mode/asset pair/amount/slippage (`expiresIn`).
 
 ## Dependencies
 * [bignumber.js](https://github.com/MikeMcl/bignumber.js)
