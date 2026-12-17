@@ -607,7 +607,7 @@ export class Exchange {
         });
         Log.info(`exchange ${channel} channel: now listening`);
     }
-    static async notify(channel: Notification, notification: NotificationData, connection?: pq.TransactionSql): Promise<boolean> {
+    static async emit(channel: Notification, notification: NotificationData, connection?: pq.TransactionSql): Promise<boolean> {
         const sql = connection || this.connection;
         try {
             await sql.notify(channel, JSON.stringify(notification));
@@ -615,38 +615,6 @@ export class Exchange {
         } catch {
             return false;
         }
-    }
-    private static bundleQueue: { type: Notification, accounts?: string[], args: Record<string, any> }[] = [ ];
-    private static readonly bundleLimit = 6_000;
-    static bundle(channel: Notification, notification: NotificationData): void {
-        this.bundleQueue.push({ type: channel, accounts: notification.accounts, args: notification.args });
-    }
-    static async flushBundle(): Promise<boolean> {
-        if (this.bundleQueue.length < 1)
-            return false;
-
-        const pending = this.bundleQueue.splice(0, this.bundleQueue.length);
-        let chunk: unknown[][] = [];
-        let size = 64;
-        const flush = async () => {
-            if (chunk.length < 1)
-                return;
-
-            await this.notify(Notification.BundleUpdate, { args: { notifications: chunk } });
-            chunk = [];
-            size = 64;
-        };
-        for (let i = 0; i < pending.length; i++) {
-            const entry = [pending[i].type, pending[i].accounts && pending[i].accounts!.length > 0 ? pending[i].accounts : null, pending[i].args];
-            const length = JSON.stringify(entry).length + 1;
-            if (chunk.length > 0 && size + length > this.bundleLimit)
-                await flush();
-
-            chunk.push(entry);
-            size += length;
-        }
-        await flush();
-        return true;
     }
     static async unlisten(channel: Notification): Promise<void> {
         const listener = this.listeners[channel];
@@ -657,7 +625,7 @@ export class Exchange {
         await listener.unlisten();
         Log.info(`exchange ${channel} channel: shutdown`);
     }
-    static async dispatchEvents(block: { number: number, time: Date }, contract: { account: string, type: string }, events: EventInfo[], connection?: pq.TransactionSql): Promise<void> {
+    static async dispatchEvents(block: { number: number, time: Date }, contract: { account: string, type: string }, events: EventInfo[], batch: NotificationBatch, connection?: pq.TransactionSql): Promise<void> {
         const accounts: Record<string, Uint256> = { };
         if (!accounts[contract.account]) {
             const accountId = await this.getAccountIdByAddress(contract.account, false, connection);
@@ -710,7 +678,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        this.bundle(Notification.ContractUpdate, { args: {} });
+                                        batch.notify(Notification.ContractUpdate, { args: {} });
                                 }
                                 Log.info(`exchange ${contract.account} market update`);
                             } catch (exception) {
@@ -929,7 +897,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        this.bundle(Notification.ContractUpdate, { args: {} });
+                                        batch.notify(Notification.ContractUpdate, { args: {} });
                                     }
                                 Log.info(`exchange ${contract.account} delegator update`);
                             } catch (exception) {
@@ -998,7 +966,7 @@ export class Exchange {
                                         }
 
                                         if (owner && delegatedPoolId) {
-                                            this.bundle(Notification.DelegatedPoolUpdate, {
+                                            batch.notify(Notification.DelegatedPoolUpdate, {
                                                 accounts: [owner],
                                                 args: {}
                                             });
@@ -1055,7 +1023,7 @@ export class Exchange {
                                         }
                                     }
 
-                                    this.bundle(Notification.DelegatedPoolUpdate, {
+                                    batch.notify(Notification.DelegatedPoolUpdate, {
                                         accounts: owner ? [owner] : undefined,
                                         args: {}
                                     });
@@ -1099,7 +1067,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        this.bundle(Notification.ContractUpdate, { args: {} });
+                                        batch.notify(Notification.ContractUpdate, { args: {} });
                                 }
 
                                 Log.info(`exchange ${contract.account} ams config update`);
@@ -1450,11 +1418,11 @@ export class Exchange {
                     if (!account)
                         throw new Error('cannot decode order account ' + result.accountId);
 
-                    this.bundle(Notification.OrderUpdate, {
+                    batch.notify(Notification.OrderUpdate, {
                         accounts: [account],
                         args: {}
                     });
-                    this.bundle(Notification.LevelUpdate, {
+                    batch.notify(Notification.LevelUpdate, {
                         args: {}
                     });
                 }
@@ -1573,11 +1541,11 @@ export class Exchange {
                     if (!account)
                         throw new Error('cannot decode order account ' + result.accountId);
 
-                    this.bundle(Notification.PoolUpdate, {
+                    batch.notify(Notification.PoolUpdate, {
                         accounts: [account],
                         args: { id: String(result.id), a: active }
                     });
-                    this.bundle(Notification.LevelUpdate, {
+                    batch.notify(Notification.LevelUpdate, {
                         args: {}
                     });
                 }
@@ -1622,7 +1590,7 @@ export class Exchange {
                 if (result != null) {
                     const accountId = takerOrder?.accountId || makerOrder?.accountId || makerPool?.accountId;
                     const account = accountId ? await this.getAccountHashById(accountId, connection) : null;
-                    this.bundle(Notification.TradeUpdate, {
+                    batch.notify(Notification.TradeUpdate, {
                         args: {
                             p: assets.primaryAsset.hash.id,
                             s: assets.secondaryAsset.hash.id,
@@ -1654,7 +1622,7 @@ export class Exchange {
         await this.resultOf(sql`UPDATE accounts SET synced = FALSE`);
         await this.rollbackBookings(blockNumber, connection);
     }
-    static async setBlock(block: Block, affectedAccounts?: string[], connection?: pq.TransactionSql): Promise<Block | null> {
+    static async setBlock(block: Block, batch: NotificationBatch, affectedAccounts?: string[], connection?: pq.TransactionSql): Promise<Block | null> {
         const sql = connection || this.connection;
         const result = await this.resultOf(sql`
         INSERT INTO blocks
@@ -1686,7 +1654,7 @@ export class Exchange {
             }
         }
 
-        this.bundle(Notification.ChainUpdate, {
+        batch.notify(Notification.ChainUpdate, {
             args: { t: block.blockNumber }
         });
         try {
@@ -3280,6 +3248,7 @@ export class Exchange {
     }
     static async setOracleTrades(trades: { asset: AssetId, trade: Omit<Trade, 'id' | 'pairId'> }[], connection: pq.TransactionSql): Promise<void> {
         const base = Quotes.globalBase();
+        const batch = new NotificationBatch();
         for (let i = 0; i < trades.length; i++) {
             const trade = trades[i];
             const pairId = await this.getPairByAssetHashes(trade.asset, null, false, true, connection);
@@ -3290,18 +3259,17 @@ export class Exchange {
             if (!result)
                 throw new Error(`${symbolOf(trade.asset)}: invalid trade`);
 
-            await this.notify(Notification.TradeUpdate, {
-                args: {
-                    p: trade.asset.id,
-                    s: null,
-                    b: base,
-                    a: null,
-                    d: result.side,
-                    r: result.price.toString(),
-                    q: result.quantity.toString()
-                }
-            }, connection);
+            batch.notify(Notification.TradeUpdate, { args: {
+                p: trade.asset.id,
+                s: null,
+                b: base,
+                a: null,
+                d: result.side,
+                r: result.price.toString(),
+                q: result.quantity.toString()
+            } });
         }
+        await batch.send(connection);
     }
     static async getAssetPriceHistory(assets: AssetId[], interval: number, points: number, connection?: pq.TransactionSql): Promise<Record<string, AssetId & { history: [number, BigNumber][] }>> {
         const sql = connection || this.connection;
@@ -4119,13 +4087,13 @@ export class Exchange {
 
         await this.resultOf(sql`UPDATE bookings SET status = ${to} WHERE id = ${bookingId.toString()}`);
 
-        await this.notify(Notification.BookingUpdate, {
+        await new NotificationBatch().notify(Notification.BookingUpdate, {
             accounts: await this.getBookingAccounts(booking, connection),
             args: {
                 a: booking.asset.id,
                 m: booking.amount.toString()
             }
-        }, connection);
+        }).send(connection);
         return await this.getBookingById(bookingId, connection);
     }
     static async expireBookings(blockNumber: number, connection?: pq.TransactionSql): Promise<void> {
@@ -4209,13 +4177,13 @@ export class Exchange {
             return await this.getBookingByTxHash(booking.txHash, connection);
 
         const bookingId = new Uint256(result[0]['id']);
-        await this.notify(Notification.BookingUpdate, {
+        await new NotificationBatch().notify(Notification.BookingUpdate, {
             accounts: [(await this.getAmsContract(connection))?.account].filter((v): v is string => v != null),
             args: {
                 a: asset.id,
                 m: booking.amount.toString()
             }
-        }, connection);
+        }).send(connection);
         return await this.getBookingById(bookingId, connection);
     }
     static async getBookingByTxHash(txHash: Uint256, connection?: pq.TransactionSql): Promise<Booking | null> {
@@ -4487,5 +4455,48 @@ export class Exchange {
             return null;
 
         return value;
+    }
+}
+export class NotificationBatch {
+    private static readonly bundleLimit = 6_000;
+    private readonly entries: { type: Notification, data: NotificationData }[] = [ ];
+    notify(channel: Notification, notification: NotificationData): NotificationBatch {
+        this.entries.push({ type: channel, data: notification });
+        return this;
+    }
+    get size(): number {
+        return this.entries.length;
+    }
+    async send(connection?: pq.TransactionSql): Promise<void> {
+        const pending = this.entries.splice(0, this.entries.length);
+        if (pending.length < 1)
+            return;
+
+        if (pending.length == 1) {
+            await Exchange.emit(pending[0].type, pending[0].data, connection);
+            return;
+        }
+
+        let chunk: unknown[][] = [];
+        let size = 64;
+        const flush = async () => {
+            if (chunk.length < 1)
+                return;
+
+            await Exchange.emit(Notification.BundleUpdate, { args: { notifications: chunk } }, connection);
+            chunk = [];
+            size = 64;
+        };
+        for (let i = 0; i < pending.length; i++) {
+            const accounts = pending[i].data.accounts;
+            const entry = [pending[i].type, accounts && accounts.length > 0 ? accounts : null, pending[i].data.args];
+            const length = JSON.stringify(entry).length + 1;
+            if (chunk.length > 0 && size + length > NotificationBatch.bundleLimit)
+                await flush();
+
+            chunk.push(entry);
+            size += length;
+        }
+        await flush();
     }
 }

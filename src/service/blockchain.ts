@@ -1,6 +1,6 @@
 import { AssetId, Chain, Spot, Pubkeyhash, RPC, Signing, Types, Uint256 } from "tangentsdk";
 import { Log } from "./../logging";
-import { Exchange } from "./exchange";
+import { Exchange, NotificationBatch } from "./exchange";
 import { Common } from "./../common";
 import { AttestationEvent, BroadcastEvent, ContractType, PreattestationEvent, PseudoEvent } from "./../types";
 import { BigNumber } from "bignumber.js";
@@ -457,7 +457,8 @@ export class Blockchain {
         const blockDate = blockTime.isNaN() ? new Date() : new Date(blockTime.toNumber());
         const blockHash = new Uint256(block.hash, 16);
         const blockRef = { number: number, time: blockDate };
-        await Exchange.setBlock({ blockNumber: number, blockHash: blockHash }, accounts);
+        const batch = new NotificationBatch();
+        await Exchange.setBlock({ blockNumber: number, blockHash: blockHash }, batch, accounts);
 
         if (linksChanged) {
             this.offchainAccounts.loaded = false;
@@ -508,13 +509,13 @@ export class Blockchain {
             try {
                 const accountRef = this.accountOf(account);
                 if (accountRef != null) {
-                    await Exchange.dispatchEvents(blockRef, accountRef, results[account]);
+                    await Exchange.dispatchEvents(blockRef, accountRef, results[account], batch);
                 }
             } catch (exception) {
                 Log.error(`failed to dispatch block events (block: ${number}, account: ${account}):`, exception);
             }
         }
-        await Exchange.flushBundle();
+        await batch.send();
     }
     static async findBlock(hash?: Uint256): Promise<any> {
         try {
@@ -589,17 +590,18 @@ export class Blockchain {
         }
 
         const top = await Exchange.getLatestBlock();
+        const batch = new NotificationBatch();
         for (let account in preattestations) {
             try {
                 const events: EventInfo[] = [];
                 for (let i = 0; i < preattestations[account].length; i++)
                     events.push(this.amsIndexedEvent(PseudoEvent.Preattestation, preattestations[account][i].txHash.toHex(), account, [preattestations[account][i]]));
-                await Exchange.dispatchEvents({ number: top?.blockNumber ?? 0, time: new Date() }, { account: account, type: ContractType.AMS }, events);
+                await Exchange.dispatchEvents({ number: top?.blockNumber ?? 0, time: new Date() }, { account: account, type: ContractType.AMS }, events, batch);
             } catch (exception) {
                 Log.error('failed to dispatch ams preattestation deposits:', exception);
             }
         }
-        await Exchange.flushBundle();
+        await batch.send();
     }
     static transactionPayments(transaction: unknown, assets?: Record<string, string>): Record<string, unknown[]> | null {
         if (transaction == null || typeof transaction != 'object')
