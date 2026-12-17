@@ -514,6 +514,7 @@ export class Blockchain {
                 Log.error(`failed to dispatch block events (block: ${number}, account: ${account}):`, exception);
             }
         }
+        await Exchange.flushBundle();
     }
     static async findBlock(hash?: Uint256): Promise<any> {
         try {
@@ -598,6 +599,7 @@ export class Blockchain {
                 Log.error('failed to dispatch ams preattestation deposits:', exception);
             }
         }
+        await Exchange.flushBundle();
     }
     static transactionPayments(transaction: unknown, assets?: Record<string, string>): Record<string, unknown[]> | null {
         if (transaction == null || typeof transaction != 'object')

@@ -140,9 +140,15 @@ class Exchange {
         client.on('message', (data: unknown) => {
             try {
                 const message = JSON.parse(String(data));
-                if (message != null && typeof message.notification == 'object' && message.notification != null && typeof message.notification.type == 'string')
-                    Exchange.onNotification(message.notification.type, message.notification.data);
-                else if (message != null && message.id != null && message.id != 'connect') {
+                if (message != null && Array.isArray(message.event) && typeof message.event[0] == 'string') {
+                    if (message.event[0] == 'bundle' && Array.isArray(message.event[1])) {
+                        for (const item of message.event[1]) {
+                            if (Array.isArray(item) && typeof item[0] == 'string')
+                                Exchange.onNotification(item[0], item[1]);
+                        }
+                    } else
+                        Exchange.onNotification(message.event[0], message.event[1]);
+                } else if (message != null && message.id != null && message.id != 'connect') {
                     const pending = Exchange.requests.pending.get(String(message.id));
                     if (pending != null)
                         pending(message);
@@ -500,11 +506,10 @@ async function main(): Promise<void> {
         callTimeout: config.callTimeout,
         connectTimeout: config.watch?.connectTimeout,
         onNotification: (type: string, data: any): void => {
-            const pool = data?.pool;
-            if (type != 'update:pool' || data?.active !== false || pool == null)
+            if (type != 'pool' || data?.a !== false || data?.id == null)
                 return;
 
-            const poolId = String(pool), now = Date.now();
+            const poolId = String(data.id), now = Date.now();
             if ((deactivatedPools[poolId] || 0) + 10_000 >= now)
                 return;
 

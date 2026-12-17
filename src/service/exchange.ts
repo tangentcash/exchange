@@ -27,15 +27,15 @@ export type PriceDescriptors = Record<string, { whitelist: boolean, base: string
 export type Connection = pq.TransactionSql;
 
 export enum Notification {
-    AuthorizerResponse = 'response:authorizer',
-    ChainUpdate = 'update:chain',
-    ContractUpdate = 'update:contract',
-    DelegatedPoolUpdate = 'update:delegated-pool',
-    OrderUpdate = 'update:order',
-    PoolUpdate = 'update:pool',
-    TradeUpdate = 'update:trade',
-    LevelUpdate = 'update:level',
-    BookingUpdate = 'update:booking'
+    ChainUpdate = 'chain',
+    ContractUpdate = 'contract',
+    DelegatedPoolUpdate = 'dp',
+    OrderUpdate = 'order',
+    PoolUpdate = 'pool',
+    TradeUpdate = 'trade',
+    LevelUpdate = 'level',
+    BookingUpdate = 'booking',
+    BundleUpdate = 'bundle'
 }
 
 export type NotificationData = {
@@ -616,6 +616,38 @@ export class Exchange {
             return false;
         }
     }
+    private static bundleQueue: { type: Notification, accounts?: string[], args: Record<string, any> }[] = [ ];
+    private static readonly bundleLimit = 6_000;
+    static bundle(channel: Notification, notification: NotificationData): void {
+        this.bundleQueue.push({ type: channel, accounts: notification.accounts, args: notification.args });
+    }
+    static async flushBundle(): Promise<boolean> {
+        if (this.bundleQueue.length < 1)
+            return false;
+
+        const pending = this.bundleQueue.splice(0, this.bundleQueue.length);
+        let chunk: unknown[][] = [];
+        let size = 64;
+        const flush = async () => {
+            if (chunk.length < 1)
+                return;
+
+            await this.notify(Notification.BundleUpdate, { args: { notifications: chunk } });
+            chunk = [];
+            size = 64;
+        };
+        for (let i = 0; i < pending.length; i++) {
+            const entry = [pending[i].type, pending[i].accounts && pending[i].accounts!.length > 0 ? pending[i].accounts : null, pending[i].args];
+            const length = JSON.stringify(entry).length + 1;
+            if (chunk.length > 0 && size + length > this.bundleLimit)
+                await flush();
+
+            chunk.push(entry);
+            size += length;
+        }
+        await flush();
+        return true;
+    }
     static async unlisten(channel: Notification): Promise<void> {
         const listener = this.listeners[channel];
         if (!listener)
@@ -678,7 +710,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        await this.notify(Notification.ContractUpdate, { args: { type: ContractType.DEX, account: contract.account } }, connection);
+                                        this.bundle(Notification.ContractUpdate, { args: {} });
                                 }
                                 Log.info(`exchange ${contract.account} market update`);
                             } catch (exception) {
@@ -897,7 +929,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        await this.notify(Notification.ContractUpdate, { args: { type: ContractType.DLP, account: contract.account } }, connection);
+                                        this.bundle(Notification.ContractUpdate, { args: {} });
                                     }
                                 Log.info(`exchange ${contract.account} delegator update`);
                             } catch (exception) {
@@ -934,7 +966,6 @@ export class Exchange {
                                         const delegatedPool = delegatedPools[i];
                                         let delegatedPoolId: Uint256 | null = null;
                                         let owner: string | null = null;
-                                        let active = true;
                                         try {
                                             const account = await this.getAccountHashById(delegatedPool.accountId, connection);
                                             if (!account)
@@ -961,16 +992,16 @@ export class Exchange {
                                             if (prevDelegatedPool) {
                                                 delegatedPoolId = prevDelegatedPool.id;
                                                 prevDelegatedPool.blockNumber = block.number;
-                                                prevDelegatedPool.active = active = false;
+                                                prevDelegatedPool.active = false;
                                                 await this.setDelegatedPool(prevDelegatedPool, false, connection);
                                             }
                                         }
 
                                         if (owner && delegatedPoolId) {
-                                            await this.notify(Notification.DelegatedPoolUpdate, {
+                                            this.bundle(Notification.DelegatedPoolUpdate, {
                                                 accounts: [owner],
-                                                args: { delegatedPoolId: delegatedPoolId, active: active }
-                                            }, connection);
+                                                args: {}
+                                            });
                                         }
                                     }
 
@@ -981,7 +1012,6 @@ export class Exchange {
                             }
 
                             if (!ownerPubkeyhash.equals(new Pubkeyhash())) {
-                                let active = true;
                                 try {
                                     const ownerId = owner ? await this.getAccountIdByAddress(owner, false, connection) : null;
                                     if (!ownerId)
@@ -1003,10 +1033,9 @@ export class Exchange {
                                     if (!pairId)
                                         throw new Error('cannot find asset pair of contract account ' + contract.account);
 
-                                    let delegatedPoolId: Uint256 | null = null;
                                     try {
                                         const share = await Blockchain.call(contract.account, UiUtil.toFunction(Spot.DLP.shareOf), [primaryAsset.toUint256(), secondaryAsset.toUint256(), owner]);
-                                        const result = await this.setDelegatedPool({
+                                        await this.setDelegatedPool({
                                             pairId: pairId,
                                             accountId: ownerId,
                                             blockNumber: block.number,
@@ -1017,23 +1046,19 @@ export class Exchange {
                                             secondaryValue: Common.bn(share.secondary_value) || new BigNumber(0),
                                             active: true
                                         }, true);
-                                        if (result) {
-                                            delegatedPoolId = result.id;
-                                        }
                                     } catch {
                                         const prevDelegatedPool = await this.getDelegatedPoolByHandle(pairId, ownerId, connection);
                                         if (prevDelegatedPool) {
-                                            delegatedPoolId = prevDelegatedPool.id;
                                             prevDelegatedPool.blockNumber = block.number;
-                                            prevDelegatedPool.active = active = false;
+                                            prevDelegatedPool.active = false;
                                             await this.setDelegatedPool(prevDelegatedPool, false, connection);
                                         }
                                     }
 
-                                    await this.notify(Notification.DelegatedPoolUpdate, {
+                                    this.bundle(Notification.DelegatedPoolUpdate, {
                                         accounts: owner ? [owner] : undefined,
-                                        args: { delegatedPoolId: delegatedPoolId || new Uint256(0), active: active }
-                                    }, connection);
+                                        args: {}
+                                    });
                                     Log.info(`exchange ${contract.account} delegated pool update (pair_id: ${pairId.toString()}, owner: ${ownerId.toString()})`);
                                 } catch (exception) {
                                     Log.error(`exchange ${contract.account} delegated pool update error (primary_asset: ${primaryAsset.id}, secondary_asset: ${secondaryAsset.id}, owner: ${owner}):`, exception);
@@ -1074,7 +1099,7 @@ export class Exchange {
                                         }
                                     }, connection);
                                     if (result != null)
-                                        await this.notify(Notification.ContractUpdate, { args: { type: ContractType.AMS, account: contract.account } }, connection);
+                                        this.bundle(Notification.ContractUpdate, { args: {} });
                                 }
 
                                 Log.info(`exchange ${contract.account} ams config update`);
@@ -1425,20 +1450,13 @@ export class Exchange {
                     if (!account)
                         throw new Error('cannot decode order account ' + result.accountId);
 
-                    await Promise.all([
-                        this.notify(Notification.OrderUpdate, {
-                            accounts: [account],
-                            args: { orderId: result.id }
-                        }, connection),
-                        this.notify(Notification.LevelUpdate, {
-                            args: result.active && result.lastPrice.gt(0) && result.lastQuantity.gt(0) ? {
-                                id: result.id,
-                                side: result.side,
-                                price: result.lastPrice,
-                                quantity: result.lastQuantity
-                            } as AggregatedLevel : { id: result.id }
-                        }, connection)
-                    ]);
+                    this.bundle(Notification.OrderUpdate, {
+                        accounts: [account],
+                        args: {}
+                    });
+                    this.bundle(Notification.LevelUpdate, {
+                        args: {}
+                    });
                 }
                 Log.info(`exchange ${contract.account} order update (order_id: ${event.orderId.toString()})`);
             } catch (exception) {
@@ -1555,49 +1573,13 @@ export class Exchange {
                     if (!account)
                         throw new Error('cannot decode order account ' + result.accountId);
 
-                    const minPrice = result.minPrice || result.lastBidPrice.multipliedBy(0.9999);
-                    const maxPrice = result.maxPrice || result.lastAskPrice.multipliedBy(1.0001);
-                    const events = [this.notify(Notification.PoolUpdate, {
+                    this.bundle(Notification.PoolUpdate, {
                         accounts: [account],
-                        args: { poolId: result.id, active: active }
-                    }, connection)];
-                    if (result.active && ((result.lastAskPrice.gt(0) && result.lastAskPrice.lt(maxPrice) && result.primaryValue.gt(0)) || (result.lastBidPrice.gt(0) && result.lastBidPrice.gt(minPrice) && result.secondaryValue.gt(0)))) {
-                        events.push(this.notify(Notification.LevelUpdate, {
-                            args: result.lastAskPrice.gt(0) && result.lastAskPrice.lt(maxPrice) && result.primaryValue.gt(0) ? {
-                                id: result.id,
-                                side: OrderSide.Sell,
-                                price: result.lastAskPrice,
-                                quantity: result.primaryValue,
-                                curve: {
-                                    minPrice: result.minPrice,
-                                    maxPrice: result.maxPrice,
-                                    primaryValue: result.primaryValue,
-                                    secondaryValue: result.secondaryValue,
-                                    feeRate: result.feeRate
-                                }
-                            } as AggregatedLevel : { id: result.id }
-                        }, connection));
-                        events.push(this.notify(Notification.LevelUpdate, {
-                            args: result.active && result.lastBidPrice.gt(0) && result.lastBidPrice.gt(minPrice) && result.secondaryValue.gt(0) ? {
-                                id: result.id,
-                                side: OrderSide.Buy,
-                                price: result.lastBidPrice,
-                                quantity: result.secondaryValue.dividedBy(result.lastBidPrice),
-                                curve: {
-                                    minPrice: result.minPrice,
-                                    maxPrice: result.maxPrice,
-                                    primaryValue: result.primaryValue,
-                                    secondaryValue: result.secondaryValue,
-                                    feeRate: result.feeRate
-                                }
-                            } as AggregatedLevel : { id: result.id }
-                        }, connection));
-                    } else {
-                        events.push(this.notify(Notification.LevelUpdate, {
-                            args: { id: result.id }
-                        }, connection));
-                    }
-                    await Promise.all(events);
+                        args: { id: String(result.id), a: active }
+                    });
+                    this.bundle(Notification.LevelUpdate, {
+                        args: {}
+                    });
                 }
                 Log.info(`exchange ${contract.account} pool update (pool_id: ${event.poolId.toString()})`);
             } catch (exception) {
@@ -1640,17 +1622,17 @@ export class Exchange {
                 if (result != null) {
                     const accountId = takerOrder?.accountId || makerOrder?.accountId || makerPool?.accountId;
                     const account = accountId ? await this.getAccountHashById(accountId, connection) : null;
-                    await this.notify(Notification.TradeUpdate, {
+                    this.bundle(Notification.TradeUpdate, {
                         args: {
-                            primaryAsset: assets.primaryAsset.hash,
-                            secondaryAsset: assets.secondaryAsset.hash,
-                            secondaryBase: base,
-                            account: account ? Signing.encodeAddress(account) : null,
-                            side: result.side,
-                            price: result.price,
-                            quantity: result.quantity
+                            p: assets.primaryAsset.hash.id,
+                            s: assets.secondaryAsset.hash.id,
+                            b: base,
+                            a: account ? Signing.encodeAddress(account) : null,
+                            d: result.side,
+                            r: result.price.toString(),
+                            q: result.quantity.toString()
                         }
-                    }, connection);
+                    });
                 }
 
                 if (base != null) {
@@ -1704,9 +1686,9 @@ export class Exchange {
             }
         }
 
-        await this.notify(Notification.ChainUpdate, {
-            args: { tip: block.blockNumber }
-        }, connection);
+        this.bundle(Notification.ChainUpdate, {
+            args: { t: block.blockNumber }
+        });
         try {
             return this.toBlock(result[0]);
         } catch {
@@ -2066,15 +2048,24 @@ export class Exchange {
             return [];
         }
     }
-    static async getAssetsByQuery(query: string, connection?: pq.TransactionSql): Promise<AssetId[]> {
+    static async getAssetsByQuery(query?: string, connection?: pq.TransactionSql): Promise<AssetId[]> {
         const sql = connection || this.connection;
-        const sensitiveTerm = query.toString().trim();
+        const sensitiveTerm = (query || '').toString().trim();
+        if (!sensitiveTerm.length) {
+            const listed = await this.resultOf(sql`SELECT hash FROM assets ORDER BY hash ASC LIMIT 1024`);
+            try {
+                return listed.map((value) => new AssetId(new Uint8Array(value['hash'])));
+            } catch {
+                return [];
+            }
+        }
+
         const term = sensitiveTerm.toUpperCase();
         const queryByChain = Buffer.from(`${term}`, 'utf8').toString('hex') + '%';
         const queryByToken = '%' + Buffer.from(`:${term}`, 'utf8').toString('hex') + '%';
         const queryByTokenSensitive = '%' + Buffer.from(`:${sensitiveTerm}`, 'utf8').toString('hex') + '%';
         const queryByChecksum = '%' + Buffer.from(`:${Hashing.atca160ascii(sensitiveTerm).substring(0, 13)}`, 'utf8').toString('hex') + '%';
-        const result = await this.resultOf(sql`SELECT hash FROM assets WHERE encode(hash, 'hex') LIKE ANY(ARRAY[${queryByChain}, ${queryByToken}, ${queryByTokenSensitive}, ${queryByChecksum}]) ORDER BY hash ASC`);
+        const result = await this.resultOf(sql`SELECT hash FROM assets WHERE encode(hash, 'hex') LIKE ANY(ARRAY[${queryByChain}, ${queryByToken}, ${queryByTokenSensitive}, ${queryByChecksum}]) ORDER BY hash ASC LIMIT 1024`);
         try {
             return result.map((value) => new AssetId(new Uint8Array(value['hash'])));
         } catch {
@@ -3301,13 +3292,13 @@ export class Exchange {
 
             await this.notify(Notification.TradeUpdate, {
                 args: {
-                    primaryAsset: trade.asset,
-                    secondaryAsset: null,
-                    secondaryBase: base,
-                    account: null,
-                    side: result.side,
-                    price: result.price,
-                    quantity: result.quantity,
+                    p: trade.asset.id,
+                    s: null,
+                    b: base,
+                    a: null,
+                    d: result.side,
+                    r: result.price.toString(),
+                    q: result.quantity.toString()
                 }
             }, connection);
         }
@@ -4131,8 +4122,8 @@ export class Exchange {
         await this.notify(Notification.BookingUpdate, {
             accounts: await this.getBookingAccounts(booking, connection),
             args: {
-                asset: booking.asset.id,
-                amount: booking.amount.toString()
+                a: booking.asset.id,
+                m: booking.amount.toString()
             }
         }, connection);
         return await this.getBookingById(bookingId, connection);
@@ -4221,8 +4212,8 @@ export class Exchange {
         await this.notify(Notification.BookingUpdate, {
             accounts: [(await this.getAmsContract(connection))?.account].filter((v): v is string => v != null),
             args: {
-                asset: asset.id,
-                amount: booking.amount.toString()
+                a: asset.id,
+                m: booking.amount.toString()
             }
         }, connection);
         return await this.getBookingById(bookingId, connection);

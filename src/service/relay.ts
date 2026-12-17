@@ -120,9 +120,6 @@ class Result {
     static data(result: any, id?: string) {
         return { id: id || undefined, error: null, result: result };
     }
-    static notification(result: any, id?: string) {
-        return { id: id || undefined, error: null, notification: result };
-    }
     static error(error: any, id?: string) {
         const retryAfter = error != null && typeof error.retryAfter == 'number' ? { retryAfter: error.retryAfter } : { };
         return { id: id || undefined, error: error && error.message ? error.message : null, result: null, ...retryAfter };
@@ -256,14 +253,17 @@ export class Relay {
         };
     }
     static notify(type: Notification, body: NotificationData): number {
+        if (type == Notification.BundleUpdate)
+            return this.notifyBundle(body);
+
         let notifications = 0;
-        let data = { type: type, data: body.args };
+        let data = [type, body.args];
         if (body.channelId == null) {
             for (let id in this.channels) {
                 try {
                     const channel = this.channels[id];
                     if (!body.accounts || Relay.anyOf(channel.accounts, body.accounts)) {
-                        channel.socket.send(JSON.stringify({ id: id, error: null, notification: data }));
+                        channel.socket.send(JSON.stringify({ event: data }));
                         ++notifications;
                     }
                 } catch { }
@@ -271,9 +271,28 @@ export class Relay {
         } else {
             const channel = this.channels[body.channelId];
             if (channel != null && (!body.accounts || Relay.anyOf(channel.accounts, body.accounts))) {
-                channel.socket.send(JSON.stringify({ id: body.channelId, error: null, notification: data }));
+                channel.socket.send(JSON.stringify({ event: data }));
                 ++notifications;
             }
+        }
+        return notifications;
+    }
+    private static notifyBundle(body: NotificationData): number {
+        const bundled = Array.isArray(body.args?.notifications) ? body.args.notifications as unknown[][] : [];
+        if (bundled.length < 1)
+            return 0;
+
+        let notifications = 0;
+        for (let id in this.channels) {
+            const channel = this.channels[id];
+            const relevant = bundled.filter((x) => !Array.isArray(x[1]) || x[1].length < 1 || Relay.anyOf(channel.accounts, x[1]));
+            if (relevant.length < 1)
+                continue;
+
+            try {
+                channel.socket.send(JSON.stringify({ event: [Notification.BundleUpdate, relevant.map((x) => [x[0], x[2]])] }));
+                ++notifications;
+            } catch { }
         }
         return notifications;
     }
@@ -331,9 +350,6 @@ export namespace Router {
             return await Blockchain.getBlockchains();
         }
         static async getQuery(args: { query?: string }): Promise<AssetId[]> {
-            if (!args.query)
-                throw new Error('Field \'query\' is required');
-
             return await Exchange.getAssetsByQuery(args.query);
         }
         static async get(args: { id?: string | number, handle?: string | number, chain?: string, token?: string, contractAddress?: string }): Promise<{ id: number, asset: AssetId }> {

@@ -57,7 +57,7 @@ The relay (`src/service/relay.ts`) serves the public HTTP API and the websocket 
 | `GET /assets` | `base`? | bootstrap bundle: price descriptors, chain descriptors, contracts, tip, fiat rate |
 | `GET /asset/prices` | — | price descriptors per symbol |
 | `GET /asset/descriptors` | — | registered chains (divisibility, finality, token/composition/routing policies) |
-| `GET /asset/query` | `query` | asset handles matching a symbol/term |
+| `GET /asset/query` | `query`? | up to 1024 asset handles matching a symbol/term; without a term, the first 1024 indexed assets |
 | `GET /asset` | one of `id` \| `handle` \| `chain`+`token`+`contractAddress` | internal id + asset resolution |
 
 **Market data**
@@ -107,7 +107,7 @@ The relay (`src/service/relay.ts`) serves the public HTTP API and the websocket 
 | `POST /swaps/respend` | `depositHash`, `broadcastHash`, `bridgeHash`, `routingAddress`, `feeQuote`?, `signature` | retries a failed withdrawal |
 | `GET /swaps/estimation` | `mode`, `from`, `to`, `amount`, `slippage`? — see **Swap Estimation** below | cost quote of the requested settlement way with human-readable assets |
 
-**Websocket channel (`/`)** — one JSON message per call: `{ "id": …, "method": "get:/market/paths", "params": { … } }`, where the method is the HTTP verb plus the route path (`get:/…`, `post:/…`); the response is the same envelope with the request `id` echoed. `{"method": "post://", "params": {"accounts": ["<address>", …]}}` subscribes the connection to account-scoped notifications, pushed as `{ "notification": { "type", "data" } }`: `update:chain`, `update:contract`, `update:order`, `update:pool`, `update:delegated-pool`, `update:trade`, `update:level`, `update:booking`. The separate `/prices` websocket is the peer-to-peer price batch feed (exchange-to-exchange traffic, not a client API).
+**Websocket channel (`/`)** — one JSON message per call: `{ "id": …, "method": "get:/market/paths", "params": { … } }`, where the method is the HTTP verb plus the route path (`get:/…`, `post:/…`); the response is the same envelope with the request `id` echoed. `{"method": "post://", "params": {"accounts": ["<address>", …]}}` subscribes the connection to account-scoped events. Events are pushed as `{ "event": [<type>, <data>] }` (no `id`): `chain` `{ t }` — block height; `contract` `{}`; `order` `{}`; `pool` `{ id, a }` — pool id, active flag; `dp` `{}`; `trade` `{ p, s, b, a, d, r, q }` — primary/secondary asset ids, quote base, account, side, price, quantity; `level` `{}`; `booking` `{ a, m }` — asset id, amount. Block-driven events (`chain`, `contract`, `order`, `pool`, `dp`, `trade`, `level`) are delivered after each block finishes processing as a single bundle event `["bundle", [[<type>, <data>], …]]`, ordered per channel and filtered to the subscriptions of each connection; clients unpack the bundle and apply the inner events in order. `booking` stays immediate. The separate `/prices` websocket is the peer-to-peer price batch feed (exchange-to-exchange traffic, not a client API).
 
 ### Anti-DoS: Booking Rate Limits
 
