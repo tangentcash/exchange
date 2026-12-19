@@ -1278,36 +1278,22 @@ export namespace Router {
             return addresses;
         }
         private static async resolveSendQuota(asset: AssetId, amount: BigNumber | null): Promise<SendQuota> {
-            for (let attempt = 0; attempt < 9; attempt++) {
-                if (attempt > 0) {
-                    const { promise, resolve } = Promise.withResolvers<void>();
-                    setTimeout(resolve, 500);
-                    await promise;
-                }
-
-                try {
-                    const feeQuotes = await RPC.estimateBridgeFee(asset, amount?.toFixed() ?? null);
-                    const tip = feeQuotes?.tip ?? new BigNumber(0);
-                    const candidates: SendQuota[] = [ ];
-                    for (const quote of Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : []) {
-                        if (typeof quote.signature != 'string' || quote.signature.length < 1 || quote.fee == null || !quote.fee.isFinite() || !quote.fee.gt(0))
-                            continue;
-
-                        if (quote.expiry_block_number == null || !quote.expiry_block_number.gt(tip))
-                            continue;
-
+            try {
+                const feeQuotes = await RPC.estimateBridgeFee(asset, amount?.toFixed() ?? null);
+                const tip = feeQuotes?.tip ?? new BigNumber(0);
+                const candidates: SendQuota[] = [ ];
+                for (const quote of Array.isArray(feeQuotes?.quotes) ? feeQuotes.quotes : []) {
+                    if (typeof quote.signature == 'string' && quote.signature && quote.fee && quote.fee.isFinite() && quote.fee.gt(0) && quote.expiry_block_number && quote.expiry_block_number.gt(tip))
                         candidates.push({ signature: quote.signature, blockNumber: quote.expiry_block_number.toFixed(), feeRate: quote.fee.toFixed() });
-                    }
-
-                    if (candidates.length > 0) {
-                        candidates.sort((a, b) => new BigNumber(a.feeRate).comparedTo(new BigNumber(b.feeRate)) ?? 0);
-                        return candidates[Math.floor(candidates.length / 2)];
-                    }
-                } catch (exception) {
-                    Log.error('relay', `failed resolving send fee quote (asset: ${asset.id}):`, exception);
                 }
-            }
 
+                if (candidates.length > 0) {
+                    candidates.sort((a, b) => new BigNumber(a.feeRate).comparedTo(new BigNumber(b.feeRate)) ?? 0);
+                    return candidates[Math.floor(candidates.length / 2)];
+                }
+            } catch (exception) {
+                Log.error('relay', `failed resolving send fee quote (asset: ${asset.id}):`, exception);
+            }
             return NoSendQuota;
         }
         static async getBooking(args: Record<string, any>): Promise<Booking> {
