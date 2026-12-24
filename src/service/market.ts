@@ -50,6 +50,9 @@ export class Quotes {
     static currencies: string[][] = [
         ["USD", "USDT", "USDC", "DAI"]
     ];
+    static aliases: Record<string, string> = {
+        USDCx: 'USDC'
+    };
     static quotes: QuoteSources = { realtime: { }, fallback: { }, currency: { }, logging: false };
     static blacklist: Record<string, Set<string>> = { };
     static cache: Record<string, Record<string, { ttl: Date, price: BigNumber }>> = { };
@@ -58,8 +61,11 @@ export class Quotes {
     static setSources(quotes: QuoteSources): void {
         this.quotes = quotes;
     }
+    static aliasOf(symbol: string): string {
+        return this.aliases[symbol] || symbol;
+    }
     private static async providerPriceOf(source: 'realtime' | 'fallback' | 'currency', primaryAsset: AssetId, secondaryAsset: AssetId): Promise<QuoteResult> {
-        const primary = symbolOf(primaryAsset), secondary = symbolOf(secondaryAsset);
+        const primary = this.aliasOf(symbolOf(primaryAsset)), secondary = this.aliasOf(symbolOf(secondaryAsset));
         if (primary == secondary)
             return { value: new BigNumber(1), source: 'cache' };
 
@@ -210,7 +216,8 @@ export class Quotes {
         return currencies ? currencies[0] || null : null;
     }
     static baseOf(asset: string): string | null {
-        const currencies = this.currencies.filter((x) => x.filter((y) => y == asset).length > 0);
+        const target = this.aliasOf(asset);
+        const currencies = this.currencies.filter((x) => x.filter((y) => y == target).length > 0);
         return currencies.length > 0 ? currencies[0][0] : null;
     }
     static assetBaseOf(asset: AssetId): string | null {

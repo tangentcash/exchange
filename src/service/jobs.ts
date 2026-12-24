@@ -38,7 +38,7 @@ export class Jobs {
                         throw new Error('global base must be set');
 
                     const base = AssetId.fromHandle(baseSymbol);
-                    const assets = await Exchange.getAssetHandles();
+                    const assets = (await Exchange.getAssetHandles()).sort((a, b) => Number(Quotes.aliasOf(symbolOf(a)) != symbolOf(a)) - Number(Quotes.aliasOf(symbolOf(b)) != symbolOf(b)));
                     const cache: Record<string, Omit<Trade, 'id' | 'pairId'>> = { };
                     const trades: { asset: AssetId, trade: Omit<Trade, 'id' | 'pairId'> }[] = [];
                     const fits = { realtime: 0, fallback: 0, currency: 0, cache: 0 };
