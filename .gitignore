@@ -7,3 +7,4 @@ log/
 src/abi/.test/transactions/
 src/abi/.test/*.js
 **/.DS_Store
+**/.predefined
